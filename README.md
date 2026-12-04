@@ -447,6 +447,15 @@ trivial-gray-streams.
 
 The application chooses when these trusted controls are written and flushed.
 
+## Progress bars
+
+Call `clinedi:progress-bar-spans` with a track width and a half-open fill range
+in cells. The result is a list of `(style . text)` spans. Choose `:appearance`
+from `:line` (the default), `:block`, `:equals`, `:hash` or `:dot`. Pass
+`:track-style` and `:fill-style` to label the spans for your renderer.
+`:bracketed-p t` adds two cells in the track style. `:marker-at` inserts one
+cell in `:marker-style` at a track boundary from zero to the track width.
+
 ## Web URLs and hyperlinks
 
 `clinedi:url-ranges` returns the character ranges of the `http` and `https`

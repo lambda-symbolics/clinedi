@@ -11,6 +11,32 @@
                (clinedi:progress-bar-spans 3 0 9))
   (check-equal "zero-width progress produces no spans" nil
                (clinedi:progress-bar-spans 0 0 9))
+  (loop for (appearance track fill) in '((:block "░" "█") (:equals "." "=")
+                                         (:hash "." "#") (:dot "○" "●"))
+        do (check-equal (format nil "Glyphs for ~S" appearance)
+                        (list (cons :fill fill) (cons :track track))
+                        (clinedi:progress-bar-spans
+                         2 -1 1 :appearance appearance :track-style :track :fill-style :fill)))
+  (loop for (start end expected) in '((0 -1 ((:track . "──")))
+                                      (4 3 ((:track . "──"))))
+        do (check-equal "The fill range is clamped to the track" expected
+                        (clinedi:progress-bar-spans 2 start end :track-style :track)))
+  (check-true "An unknown appearance signals a type error"
+              (handler-case (progn (clinedi:progress-bar-spans 2 0 1 :appearance :unknown) nil)
+                (type-error () t)))
+  (loop for (marker-at expected-offset) in '((-1 1) (0 1) (1 2) (3 4) (5 6) (6 7) (7 7))
+        do (let* ((spans  (clinedi:progress-bar-spans
+                           6 2 4 :appearance :equals :bracketed-p t :marker-at marker-at
+                           :track-style :track :fill-style :fill :marker-style :marker))
+                  (prefix (ldiff spans (member :marker spans :key #'first))))
+             (check-equal "The marker is inserted at the clamped boundary"
+                          expected-offset
+                          (loop for (nil . text) in prefix sum (clinedi:text-cell-width text)))
+             (check-equal "Inserting a marker preserves the fill width" 2
+                          (loop for (style . text) in spans
+                                when (eq style :fill) sum (clinedi:text-cell-width text)))
+             (check-equal "The marker and brackets add three cells to the track" 9
+                          (loop for (nil . text) in spans sum (clinedi:text-cell-width text)))))
   (flet ((expected-marker (payload)
            "Return the exact OSC 133 ST control for PAYLOAD."
            (format nil "~c]133;~a~c~c"
