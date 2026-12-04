@@ -38,6 +38,7 @@
    #:terminal-start
    #:terminal-stop
    #:terminal-read-event
+   #:terminal-try-read-event
    #:terminal-input-ready-p
    #:terminal-write
    #:terminal-write-text

@@ -70,6 +70,62 @@
         thereis (or (= code 27)
                     (<= 128 code 159))))
 
+(defclass fragmented-input-stream (trivial-gray-streams:fundamental-character-input-stream)
+  ((chunk :initform nil :accessor fragmented-input-chunk
+          :documentation "The stream for the current fragment, or NIL."))
+  (:documentation "A stream that has no input between supplied fragments."))
+
+(defmethod trivial-gray-streams:stream-read-char-no-hang ((stream fragmented-input-stream))
+  "Return a character from the current fragment if one is available."
+  (let ((chunk (fragmented-input-chunk stream)))
+    (if chunk (read-char chunk nil nil))))
+
+(defmethod trivial-gray-streams:stream-read-char ((stream fragmented-input-stream))
+  "Read from STREAM and fail instead of blocking for a missing fragment."
+  (or (trivial-gray-streams:stream-read-char-no-hang stream)
+      (error "The decoder read past the supplied fragment.")))
+
+(defun test-terminal-try-read-event ()
+  "Test that a try-read defers a fragment or paste for the ordinary reader."
+  (let ((escape                                                *terminal-escape-character*)
+        (clinedi:*terminal-unbracketed-paste-coalesce-seconds* 0)
+        (clinedi:*terminal-escape-delay-seconds*               0))
+    (dolist (case (list (list (format nil "~C[" escape) "Aa" :up)
+                        (list (format nil "~CO" escape) "Db" :left)
+                        (list (format nil "~C[200~~pre" escape)
+                              (format nil "fix~C[201~~c" escape) '(:paste "prefix"))
+                        (list (format nil "~C[~A" escape (make-string 66 :initial-element #\1))
+                              "~d" :ignore)))
+      (destructuring-bind (prefix suffix expected) case
+        (let* ((input    (make-instance 'fragmented-input-stream))
+               (terminal (make-instance 'test-buffered-terminal :input-stream input :interactive-p t)))
+          (check-equal "quiet input returns no event" '(nil nil)
+                       (multiple-value-list (clinedi:terminal-try-read-event terminal)))
+          (setf (fragmented-input-chunk input) (make-string-input-stream (string escape)))
+          (check-equal "standalone Escape reads as Escape" '(:escape t)
+                       (multiple-value-list (clinedi:terminal-try-read-event terminal)))
+          (setf (fragmented-input-chunk input) (make-string-input-stream prefix))
+          (check-equal "the first fragment defers" '(:deferred t)
+                       (multiple-value-list (clinedi:terminal-try-read-event terminal)))
+          (setf (fragmented-input-chunk input) (make-string-input-stream suffix))
+          (check-equal "the next fragment does not resume a try-read" '(:deferred t)
+                       (multiple-value-list (clinedi:terminal-try-read-event terminal)))
+          (check-equal "the ordinary reader resumes the deferred event" expected (terminal-read-event terminal))
+          (check-equal "the key after deferred input arrives once"
+                       (list ':insert (subseq suffix (1- (length suffix))))
+                       (terminal-read-event terminal))))))
+  (let* ((input    (make-string-input-stream (format nil "~Craw" (code-char 22))))
+         (terminal (make-instance 'test-buffered-terminal :input-stream input :interactive-p t)))
+    (check-equal "Ctrl-V defers before paste collection" '(:deferred t)
+                 (multiple-value-list (clinedi:terminal-try-read-event terminal)))
+    (check-equal "the ordinary reader gets the literal paste" '(:paste "raw") (terminal-read-event terminal)))
+  (let* ((input    (make-string-input-stream (format nil "a~%b~C" (code-char 3))))
+         (terminal (make-instance 'test-buffered-terminal :input-stream input :interactive-p t)))
+    (check-equal "a multiline burst cannot issue a cancel command"
+                 (list (list ':paste (format nil "a~%b~C" (code-char #xfffd))) t)
+                 (multiple-value-list (clinedi:terminal-try-read-event terminal))))
+  t)
+
 (defun test-terminal-input-decoding ()
   "Test production key decoding and bracketed or raw paste collection."
   (let* ((escape      *terminal-escape-character*)
@@ -616,6 +672,7 @@
   (test-terminal-write-text)
   (test-terminal-alternate-screen)
   (test-terminal-input-decoding)
+  (test-terminal-try-read-event)
   (test-terminal-size-resolution)
   (test-terminal-size-noninteractive-query)
   #+(and sbcl (not win32)) (test-terminal-size-tput-output)

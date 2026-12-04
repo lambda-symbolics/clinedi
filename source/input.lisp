@@ -58,8 +58,13 @@ buffer."
   (let ((code (char-code character)))
     (or (< code 32) (<= 127 code 159))))
 
+(defvar *input-defer-event-tag* nil
+  "The tag to throw to before decoding a paste during a try-read.")
+
 (defun input--read-bracketed-paste (stream)
   "Read a complete bracketed-paste payload from STREAM."
+  (when *input-defer-event-tag*
+    (throw *input-defer-event-tag* ':deferred))
   (let ((payload (make-string-output-stream))
         (matched 0)
         (marker  *bracketed-paste-end*))
