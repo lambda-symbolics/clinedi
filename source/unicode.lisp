@@ -542,6 +542,23 @@ when necessary, so the returned string never contains a partial grapheme."
                             prefix-end next))
              (subseq text safe-start prefix-end)))))))
 
+(defun text-cell-ellipsize (text width)
+  "Return plain TEXT unchanged if it fits within WIDTH terminal cells.
+
+If TEXT does not fit, reserve one cell for U+2026 and append it to the longest
+prefix that fits without splitting a grapheme. Return an empty string if no
+cells are available for the ellipsis. Negative widths count as zero."
+  (let ((width (max 0 width)))
+    (cond
+      ((<= (text-cell-width text) width)
+       text)
+      ((zerop width)
+       "")
+      ((= width 1)
+       "…")
+      (t
+       (concatenate 'string (text-cell-prefix text (1- width)) "…")))))
+
 (defun text-cell-fit (text width &key (alignment ':left))
   "Clip plain TEXT at a grapheme boundary and space-pad it to WIDTH cells.
 
