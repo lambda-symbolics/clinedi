@@ -156,7 +156,7 @@
   "Write trusted TEXT, using CRLF for its newlines on an interactive TERMINAL.
 
 Do not sanitize control sequences or flush output."
-  (let ((start 0)
+  (let ((start    0)
         (line-end (if (terminal-interactive-p terminal)
                       (format nil "~C~C" #\Return #\Newline)
                       (string #\Newline))))

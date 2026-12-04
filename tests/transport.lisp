@@ -579,9 +579,9 @@
   "Check trusted writes with leading and trailing line breaks."
   (dolist (interactive-p '(nil t))
     (let* ((terminal (make-instance 'protocol-recording-stream-terminal
-                                    :interactive-p interactive-p
+                                    :interactive-p         interactive-p
                                     :input-file-descriptor -1))
-           (text (format nil "~%~C[0m~%" #\Escape))
+           (text     (format nil "~%~C[0m~%" #\Escape))
            (line-end (if interactive-p (format nil "~C~C" #\Return #\Newline)
                          (string #\Newline))))
       (clinedi:terminal-write-text terminal text)
