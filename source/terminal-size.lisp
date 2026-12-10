@@ -5,7 +5,7 @@
 (defun terminal-current-size
     (&key (file-descriptor
             (when (fboundp 'terminal-standard-input-file-descriptor)
-              (funcall 'terminal-standard-input-file-descriptor)))
+              (funcall (symbol-function 'terminal-standard-input-file-descriptor))))
           (terminal-io *terminal-io*)
           (default-rows *terminal-default-rows*)
           (default-columns *terminal-default-columns*))
@@ -20,7 +20,7 @@ Without a loaded native adapter, or with NIL FILE-DESCRIPTOR, skip native lookup
   (check-type default-columns (integer 1))
   (multiple-value-bind (rows columns)
       (if (and file-descriptor (fboundp 'terminal-file-descriptor-size))
-          (funcall 'terminal-file-descriptor-size file-descriptor)
+          (funcall (symbol-function 'terminal-file-descriptor-size) file-descriptor)
           (values nil nil))
     (values
      (or rows

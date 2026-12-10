@@ -257,6 +257,7 @@
    #:line-editor-event-error-event
    #:line-editor-event-error-kind
    #:line-editor-move-vertical
+   #:line-editor-move-row-boundary
    #:line-editor-render
 
    ;; Candidate selection

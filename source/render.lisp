@@ -497,6 +497,44 @@ retains the original preferred cell column across shorter rows."
             (slot-value editor 'vertical-column) preferred-column)
       t)))
 
+(defun line-editor-move-row-boundary
+    (editor command &key columns (prompt-width 0))
+  "Move EDITOR to an editable edge of the current visual row.
+
+COMMAND is :HOME for the left edge or :END for the right edge. COLUMNS is the
+terminal width. PROMPT-WIDTH is the cell width of the final editable prompt
+line. At equal columns, :HOME uses the earlier source index and :END uses
+the later one. Return true if the cursor moved."
+  (check-type editor line-editor)
+  (check-type command (member :home :end))
+  (let* ((text        (line-editor-text editor))
+         (cursor      (line-editor-cursor editor))
+         (layout      (screen--editor-layout text prompt-width columns))
+         (home-p      (eq command :home))
+         (best-index  cursor)
+         (best-column nil))
+    (multiple-value-bind (cursor-row cursor-column)
+        (screen--editor-position layout cursor)
+      (setf best-column cursor-column)
+      ;; Layout can record positions inside CRLF or after a hidden space.
+      ;; Compare the positions in source order against whole graphemes.
+      (loop with boundary = 0
+            for (index row column) in (screen-editor-layout-positions layout)
+            until (> row cursor-row)
+            when (= row cursor-row)
+              do (loop while (< boundary index)
+                       do (setf boundary (grapheme-next-boundary text boundary)))
+                 (when (and (= boundary index)
+                            (if home-p
+                                (or (< column best-column)
+                                    (and (= column best-column) (< index best-index)))
+                                (or (> column best-column)
+                                    (and (= column best-column) (> index best-index)))))
+                   (setf best-index index
+                         best-column column))))
+    (line-editor--set-cursor editor best-index)
+    (/= cursor best-index)))
+
 (defun screen-window
     (text &key (cursor (length text)) (columns 80) (rows 24))
   "Return a cursor-containing character window of TEXT fitting within ROWS.

@@ -273,6 +273,24 @@
                                       (ansi-clear-line-right)
                                       #\return)
                               output))))))
+  (let ((keymap     (default-line-editor-keymap))
+        (escape     (code-char 27))
+        (size-calls 0))
+    (keymap-bind keymap :home :end)
+    (keymap-bind keymap :end :home)
+    (with-input-from-string
+        (input-stream (format nil "a abc xyzw~{~c[D~}~c[1;1F!~c[1;1H?~%"
+                              (make-list 6 :initial-element escape) escape escape))
+      (let ((line (edit-line (format nil "preamble~%~a" (ansi-colorize "猫> " :bright-black))
+                             :input-stream           input-stream
+                             :output-stream          (make-string-output-stream)
+                             :keymap                 keymap
+                             :terminal-size-function (lambda ()
+                                                       ;; Resize while reading the key mapped to Home.
+                                                       (values 24 (if (<= (incf size-calls) 34) 24 8)))
+                             :raw-mode-function      (lambda () t)
+                             :bracketed-paste-p      nil)))
+        (check-equal "Remapped Home and End edit the resized visual row" "a !abc? xyzw" line))))
   (multiple-value-bind (line kind output restores)
       (terminal-editor-test--read
        (format nil "~c[A~%" (code-char 27))
@@ -350,6 +368,14 @@
       (check-equal "typed input submits after retaining selection" :line kind)
       (check-true "live completion renders supplied labels"
                   (search "PRINTF" output)))
+    (let ((line (terminal-editor-test--read
+                 (format nil "keep~c~cpri~c~c[1;1H!~%" (code-char 27) #\return #\tab (code-char 27))
+                 :raw-mode-function          (lambda () t)
+                 :bracketed-paste-p          nil
+                 :completion-function        #'complete
+                 :completion-accept-function #'accept)))
+      (check-equal "Home moves within the accepted completion row"
+                   (format nil "keep~%!print ") line))
     (multiple-value-bind (line kind output restores)
         (terminal-editor-test--read
          (format nil "pri~c~c[Z!~%" #\tab (code-char 27))

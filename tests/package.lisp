@@ -162,6 +162,7 @@
                 #:line-editor-execute-command
                 #:line-editor-handle-event
                 #:line-editor-move-vertical
+                #:line-editor-move-row-boundary
                 #:line-editor-render
                 #:make-selector
                 #:selector-items

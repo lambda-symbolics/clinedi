@@ -217,6 +217,16 @@ event, and return the same action and optional payload pair as
 built-in behavior. `line-editor-command-for-event` exposes resolution separately
 for event loops that need to inspect a command before executing it.
 
+In `edit-line`, Home and End move to the editable edges of the current visual
+row. In your own event loop, resolve the event and let completion handle the
+command first. For a resolved `:home` or `:end`, call
+`(line-editor-move-row-boundary editor command :columns columns :prompt-width width)`.
+Pass the current terminal width and the cell width of the final editable prompt
+line. Use zero if the prompt is on a separate row. Handle the command even if
+the function returns `nil`, which means that the cursor was already at the edge.
+Without screen geometry, `line-editor-execute-command` moves to the start or end
+of the whole buffer.
+
 Keymaps support parent fallback. For a compound event such as
 `(:insert "x")`, lookup checks that exact event, then `:insert`, before moving
 to the parent. `keymap-unbind` removes a local binding and reveals its parent;
