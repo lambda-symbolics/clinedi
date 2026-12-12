@@ -2,18 +2,50 @@
 
 (in-package #:clinedi)
 
-(defun progress-bar-spans (width start end &key track-style fill-style)
-  "Return (STYLE . TEXT) spans for a WIDTH-cell bar filled from START below END.
+(defun progress-bar-spans (width start end &key (appearance :line) bracketed-p
+                                               track-style fill-style marker-at marker-style)
+  "Return (STYLE . TEXT) spans for a bar with WIDTH track cells.
 
-Clamp nonnegative START and END to the bar, omitting empty spans."
-  (flet ((segment (style character count)
-           (when (plusp count)
-             (list (cons style (make-string count :initial-element character))))))
-    (let* ((end   (min width end))
-           (start (min start end)))
-      (append (segment track-style #\─ start)
-              (segment fill-style #\━ (- end start))
-              (segment track-style #\─ (- width end))))))
+WIDTH is a nonnegative integer. Fill the cells from START up to but excluding
+END. Clamp END to [0, WIDTH] and START to [0, END]. APPEARANCE selects :LINE,
+:BLOCK, :EQUALS, :HASH or :DOT characters. If BRACKETED-P is true, add brackets
+in TRACK-STYLE. If MARKER-AT is not NIL, insert a vertical bar in MARKER-STYLE
+after that many track cells, clamped to [0, WIDTH]. Brackets and the marker add
+cells to WIDTH."
+  (destructuring-bind (track fill)
+      (ecase appearance
+        (:line
+         '(#\─ #\━))
+        (:block
+         '(#\░ #\█))
+        (:equals
+         '(#\. #\=))
+        (:hash
+         '(#\. #\#))
+        (:dot
+         '(#\○ #\●)))
+    (let* ((end   (max 0 (min width end)))
+           (start (max 0 (min end start))))
+      (labels ((segment (style character count)
+                 "Return one span for COUNT copies of CHARACTER, or NIL if COUNT is zero."
+                 (when (plusp count)
+                   (list (cons style (make-string count :initial-element character)))))
+
+               (slice (left right)
+                 "Return the track and fill spans between LEFT and RIGHT."
+                 (let ((fill-start (max left (min right start)))
+                       (fill-end   (max left (min right end))))
+                   (append (segment track-style track (- fill-start left))
+                           (segment fill-style fill (- fill-end fill-start))
+                           (segment track-style track (- right fill-end))))))
+        (append (when bracketed-p (segment track-style #\[ 1))
+                (if marker-at
+                    (let ((boundary (max 0 (min width marker-at))))
+                      (append (slice 0 boundary)
+                              (segment marker-style #\| 1)
+                              (slice boundary width)))
+                    (slice 0 width))
+                (when bracketed-p (segment track-style #\] 1)))))))
 
 (defun screen-position (text &key (prompt-width 0) (columns 80) (start 0)
                                   (end (length text)))
@@ -464,6 +496,44 @@ retains the original preferred cell column across shorter rows."
       (setf (slot-value editor 'cursor) (first best)
             (slot-value editor 'vertical-column) preferred-column)
       t)))
+
+(defun line-editor-move-row-boundary
+    (editor command &key columns (prompt-width 0))
+  "Move EDITOR to an editable edge of the current visual row.
+
+COMMAND is :HOME for the left edge or :END for the right edge. COLUMNS is the
+terminal width. PROMPT-WIDTH is the cell width of the final editable prompt
+line. At equal columns, :HOME uses the earlier source index and :END uses
+the later one. Return true if the cursor moved."
+  (check-type editor line-editor)
+  (check-type command (member :home :end))
+  (let* ((text        (line-editor-text editor))
+         (cursor      (line-editor-cursor editor))
+         (layout      (screen--editor-layout text prompt-width columns))
+         (home-p      (eq command :home))
+         (best-index  cursor)
+         (best-column nil))
+    (multiple-value-bind (cursor-row cursor-column)
+        (screen--editor-position layout cursor)
+      (setf best-column cursor-column)
+      ;; Layout can record positions inside CRLF or after a hidden space.
+      ;; Compare the positions in source order against whole graphemes.
+      (loop with boundary = 0
+            for (index row column) in (screen-editor-layout-positions layout)
+            until (> row cursor-row)
+            when (= row cursor-row)
+              do (loop while (< boundary index)
+                       do (setf boundary (grapheme-next-boundary text boundary)))
+                 (when (and (= boundary index)
+                            (if home-p
+                                (or (< column best-column)
+                                    (and (= column best-column) (< index best-index)))
+                                (or (> column best-column)
+                                    (and (= column best-column) (> index best-index)))))
+                   (setf best-index index
+                         best-column column))))
+    (line-editor--set-cursor editor best-index)
+    (/= cursor best-index)))
 
 (defun screen-window
     (text &key (cursor (length text)) (columns 80) (rows 24))

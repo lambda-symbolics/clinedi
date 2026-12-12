@@ -483,7 +483,7 @@ prints the final prompt line and uses ordinary READ-LINE."
                                 (aref display-indexes
                                       (line-editor-cursor editor)))))
 
-                      (vertical-command (command)
+                      (screen-command (command)
                         (case command
                           (:up
                            (unless (line-editor-move-vertical
@@ -497,12 +497,18 @@ prints the final prompt line and uses ordinary READ-LINE."
                                     :columns      columns
                                     :prompt-width prompt-width)
                              ':history-next))
+                          ((:home :end)
+                           (line-editor-move-row-boundary
+                            editor command
+                            :columns      columns
+                            :prompt-width prompt-width)
+                           nil)
                           (t
                            command)))
 
                       (handle-editor-command (event command)
                         (let ((effective-command
-                                (vertical-command command)))
+                                (screen-command command)))
                           (when effective-command
                             (multiple-value-bind (action payload)
                                 (line-editor-execute-command

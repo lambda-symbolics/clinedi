@@ -84,7 +84,7 @@
     :initarg       :event-decoder
     :initform      #'terminal--default-event-decoder
     :reader        stream-terminal-event-decoder
-    :documentation "Application event-decoding callback taking STREAM and :ESCAPE-DELAY.")
+    :documentation "A decoder taking STREAM and :ESCAPE-DELAY. Decoding must be safe to repeat from a saved prefix.")
    (styling-p-function
     :initarg       :styling-p-function
     :initform      #'terminal--default-styling-p
@@ -100,6 +100,11 @@
     :accessor      stream-terminal-pending-input-stream
     :type          (or null stream)
     :documentation "Buffered terminal bytes awaiting semantic event decoding.")
+   (deferred-prefix
+    :initform      nil
+    :accessor      stream-terminal-deferred-prefix
+    :type          (or null string)
+    :documentation "The bounded prefix of an event that needs an ordinary read.")
    (output-stream
     :initarg       :output-stream
     :reader        stream-terminal-output-stream
@@ -133,8 +138,17 @@
 (defgeneric terminal-read-event (terminal)
   (:documentation "Read and return one semantic input event from TERMINAL."))
 
+(defgeneric terminal-try-read-event (terminal)
+  (:documentation "Return an event and true, or NIL and false if there is no input yet.
+
+Return :DEFERRED and true if the next event needs an ordinary read. Further
+try-reads return :DEFERRED without consuming input. Only one reader may own
+TERMINAL at a time. Stream terminals use the usual delays for burst
+coalescence and standalone Escape. They do not wait for a fragmented CSI
+or SS3 sequence or a paste to complete."))
+
 (defgeneric terminal-input-ready-p (terminal)
-  (:documentation "Return true when TERMINAL can read an event without blocking."))
+  (:documentation "Return true if TERMINAL has input available to start or resume an ordinary read."))
 
 (defmethod terminal-input-ready-p ((terminal terminal))
   "Assume application-provided TERMINAL transports have an event ready."
@@ -156,7 +170,7 @@
   "Write trusted TEXT, using CRLF for its newlines on an interactive TERMINAL.
 
 Do not sanitize control sequences or flush output."
-  (let ((start 0)
+  (let ((start    0)
         (line-end (if (terminal-interactive-p terminal)
                       (format nil "~C~C" #\Return #\Newline)
                       (string #\Newline))))
@@ -243,6 +257,7 @@ Do not sanitize control sequences or flush output."
     (not
      (null
       (or (not (terminal-interactive-p terminal))
+          (stream-terminal-deferred-prefix terminal)
           pending
           (listen (stream-terminal-input-stream terminal)))))))
 
@@ -292,20 +307,24 @@ Do not sanitize control sequences or flush output."
 (defparameter *terminal-unbracketed-paste-maximum-characters* 1000000
   "The maximum characters retained from one unbracketed paste burst.")
 
-(defun terminal--read-input-burst (stream)
-  "Return one bounded burst currently available from STREAM, or NIL at EOF."
-  (let ((first (read-char stream nil nil)))
-    (unless first
-      (return-from terminal--read-input-burst nil))
+(defparameter *terminal-try-read-prefix-limit* 64
+  "The maximum characters replayed when a try-read defers decoding.")
+
+(defun terminal--read-input-burst (stream &key try-p)
+  "Return a bounded burst, :EOF at stream end, or NIL if TRY-P and no input is ready."
+  (let ((first (if try-p (read-char-no-hang stream nil ':eof) (read-char stream nil ':eof)))
+        (limit (if try-p
+                   (min *terminal-unbracketed-paste-maximum-characters* 1000000)
+                   *terminal-unbracketed-paste-maximum-characters*)))
+    (unless (characterp first)
+      (return-from terminal--read-input-burst first))
     (when (plusp *terminal-unbracketed-paste-coalesce-seconds*)
       (sleep *terminal-unbracketed-paste-coalesce-seconds*))
-    (let ((characters (list first))
-          (count      1))
-      (loop while (< count *terminal-unbracketed-paste-maximum-characters*)
-            for character = (read-char-no-hang stream nil nil)
-            while character
-            do (push character characters)
-               (incf count))
+    (let ((characters (list first)))
+      (loop repeat (1- limit)
+            do (let ((character (read-char-no-hang stream nil nil)))
+                 (unless character (return))
+                 (push character characters)))
       (coerce (nreverse characters) 'string))))
 
 (defun terminal--multiline-paste-burst-p (text event-prefix-p-function)
@@ -329,46 +348,118 @@ text cannot invoke editing commands."
               text)
        t))
 
+(defclass terminal-try-input-stream (trivial-gray-streams:fundamental-character-input-stream)
+  ((prefix :initarg :prefix :reader terminal-try-input-prefix
+           :documentation "The unread portion of the bounded input burst, or NIL.")
+   (input :initarg :input :reader terminal-try-input-source
+          :documentation "The raw input stream used beyond the prefix.")
+   (replay :initform      (make-array *terminal-try-read-prefix-limit* :element-type 'character :fill-pointer 0)
+           :reader        terminal-try-input-replay
+           :documentation "The prefix consumed by the decoder during this attempt.")
+   (unread-p :initform nil :accessor terminal-try-input-unread-p
+             :documentation "Whether to return the last consumed character again."))
+  (:documentation "A nonblocking decoder stream that records one bounded prefix for replay."))
+
+(defmethod trivial-gray-streams:stream-read-char-no-hang ((stream terminal-try-input-stream))
+  "Read from STREAM without waiting or consuming beyond the replay bound."
+  (let ((replay (terminal-try-input-replay stream)))
+    (cond
+      ((shiftf (terminal-try-input-unread-p stream) nil)
+       (char replay (1- (length replay))))
+      ((= (length replay) (array-total-size replay))
+       (throw *input-defer-event-tag* ':deferred))
+      (t
+       (let* ((prefix    (terminal-try-input-prefix stream))
+              (character (if prefix (read-char prefix nil nil))))
+         (unless character
+           (setf character (read-char-no-hang (terminal-try-input-source stream) nil ':eof)))
+         (when (characterp character)
+           (vector-push character replay))
+         character)))))
+
+(defmethod trivial-gray-streams:stream-read-char ((stream terminal-try-input-stream))
+  "Read from STREAM or defer if the decoder needs input that has not arrived."
+  (or (trivial-gray-streams:stream-read-char-no-hang stream)
+      (throw *input-defer-event-tag* ':deferred)))
+
+(defmethod trivial-gray-streams:stream-unread-char ((stream terminal-try-input-stream) character)
+  "Make STREAM return the last read CHARACTER again."
+  (declare (ignore character))
+  (setf (terminal-try-input-unread-p stream) t)
+  nil)
+
+(defun terminal--try-decode-editing-event (terminal prefix)
+  "Try decoding one event and retain any prefix needed for an ordinary read."
+  (let* ((stream                  (make-instance 'terminal-try-input-stream
+                                    :prefix prefix :input (stream-terminal-input-stream terminal)))
+         (*input-defer-event-tag* (list nil))
+         (event                   ':deferred))
+    (unwind-protect
+         (setf event (catch *input-defer-event-tag*
+                       (let ((decoded (funcall (stream-terminal-event-decoder terminal) stream
+                                               :escape-delay *terminal-escape-delay-seconds*)))
+                         (if (terminal-try-input-unread-p stream) ':deferred decoded))))
+      (setf (stream-terminal-pending-input-stream terminal) (if (and prefix (listen prefix)) prefix)
+            (stream-terminal-deferred-prefix terminal) (if (eq event ':deferred)
+                                                         (terminal-try-input-replay stream))))
+    (values event t)))
+
 (defun terminal--decode-buffered-editing-event
-    (terminal prefix-stream
-     &key (escape-delay *terminal-escape-delay-seconds*))
-  "Decode one event from PREFIX-STREAM followed by TERMINAL's raw input."
-  (let ((event
-          (funcall (stream-terminal-event-decoder terminal)
-           (make-concatenated-stream
-            prefix-stream
-            (stream-terminal-input-stream terminal))
-           :escape-delay escape-delay)))
+    (terminal prefix-stream &key (escape-delay *terminal-escape-delay-seconds*) replay)
+  "Decode one event from REPLAY and PREFIX-STREAM, if given, then TERMINAL's raw input."
+  (let* ((input (stream-terminal-input-stream terminal))
+         (event (funcall (stream-terminal-event-decoder terminal)
+                  (apply #'make-concatenated-stream
+                         (append (if replay (list (make-string-input-stream replay)))
+                                 (if prefix-stream (list prefix-stream))
+                                 (list input)))
+                  :escape-delay escape-delay)))
     (setf (stream-terminal-pending-input-stream terminal)
-          (and (listen prefix-stream) prefix-stream))
+          (if (and prefix-stream (listen prefix-stream)) prefix-stream))
     event))
 
-(defun terminal-read-editing-event
-    (terminal &key (escape-delay *terminal-escape-delay-seconds*))
-  "Read one event, batching plain input and preserving multiline paste bursts."
-  (let ((pending (stream-terminal-pending-input-stream terminal)))
+(defun terminal--read-editing-input (terminal &key escape-delay try-p)
+  "Read an editing event or try to read without waiting for more input."
+  (when (and try-p (stream-terminal-deferred-prefix terminal))
+    (return-from terminal--read-editing-input (values ':deferred t)))
+  (let ((pending (stream-terminal-pending-input-stream terminal))
+        (replay  (shiftf (stream-terminal-deferred-prefix terminal) nil)))
     (when (and pending (not (listen pending)))
       (setf (stream-terminal-pending-input-stream terminal) nil
             pending nil))
-    (if pending
-        (terminal--decode-buffered-editing-event
-         terminal pending :escape-delay escape-delay)
-        (let ((burst
-                (terminal--read-input-burst
-                 (stream-terminal-input-stream terminal))))
-          (cond
-            ((null burst)
-             ':stream-end)
-            ((terminal--multiline-paste-burst-p
-              burst (stream-terminal-event-prefix-p-function terminal))
-             (list ':paste (sanitize-text burst)))
-            ((terminal--plain-text-burst-p burst)
-             (list ':insert burst))
-            (t
-             (terminal--decode-buffered-editing-event
-              terminal
-              (make-string-input-stream burst)
-              :escape-delay escape-delay)))))))
+    (let ((burst (unless (or pending replay)
+                   (terminal--read-input-burst (stream-terminal-input-stream terminal) :try-p try-p))))
+      (cond
+        (replay
+         (values (terminal--decode-buffered-editing-event
+                  terminal pending :replay replay :escape-delay escape-delay) t))
+        ((and (null pending) (null burst))
+         (values nil nil))
+        ((eq burst ':eof)
+         (values ':stream-end t))
+        ((and burst (terminal--multiline-paste-burst-p burst (stream-terminal-event-prefix-p-function terminal)))
+         (values (list ':paste (sanitize-text burst)) t))
+        ((and burst (terminal--plain-text-burst-p burst))
+         (values (list ':insert burst) t))
+        (t
+         (let ((prefix (or pending (make-string-input-stream burst))))
+           (if try-p
+               (terminal--try-decode-editing-event terminal prefix)
+               (values (terminal--decode-buffered-editing-event terminal prefix :escape-delay escape-delay) t))))))))
+
+(defun terminal-read-editing-event (terminal &key (escape-delay *terminal-escape-delay-seconds*))
+  "Read one event, batching plain input and preserving multiline paste bursts."
+  (values (terminal--read-editing-input terminal :escape-delay escape-delay)))
+
+(defmethod terminal-try-read-event ((terminal terminal))
+  "Defer input on a transport that supplies no try-read method."
+  (values ':deferred t))
+
+(defmethod terminal-try-read-event ((terminal stream-terminal))
+  "Try to decode an editing event from TERMINAL without waiting for more input."
+  (if (terminal-interactive-p terminal)
+      (terminal--read-editing-input terminal :try-p t)
+      (values ':deferred t)))
 
 (define-condition terminal-error (error)
   ((message :initarg :message :reader terminal-error-message
@@ -504,6 +595,8 @@ arrives inside one."
 
 (defun read-paste-burst (stream &key (idle-seconds 0.05) (maximum-characters 1000000))
   "Read a bounded literal paste until an idle gap, returning :PASTE or :IGNORE."
+  (when *input-defer-event-tag*
+    (throw *input-defer-event-tag* ':deferred))
   (let ((characters (loop repeat maximum-characters
                           collect (or (read-char-no-hang stream nil nil)
                                       (progn (sleep idle-seconds)

@@ -38,6 +38,7 @@
    #:terminal-start
    #:terminal-stop
    #:terminal-read-event
+   #:terminal-try-read-event
    #:terminal-input-ready-p
    #:terminal-write
    #:terminal-write-text
@@ -88,6 +89,7 @@
    #:grapheme-cell-width
    #:text-cell-width
    #:text-cell-prefix
+   #:text-cell-ellipsize
    #:text-cell-fit
    #:text-cell-window
    #:wrap-text
@@ -255,6 +257,7 @@
    #:line-editor-event-error-event
    #:line-editor-event-error-kind
    #:line-editor-move-vertical
+   #:line-editor-move-row-boundary
    #:line-editor-render
 
    ;; Candidate selection

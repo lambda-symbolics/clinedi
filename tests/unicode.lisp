@@ -6,8 +6,25 @@
   "Return a string containing the characters identified by CODES."
   (coerce (mapcar #'code-char codes) 'string))
 
+(defun run-text-cell-ellipsize-tests ()
+  "Test that ellipsis clipping fits whole graphemes without padding."
+  (let ((combined   (unicode-tests--string #x65 #x301))
+        (zero-width (unicode-tests--string #x301)))
+    (dolist (entry (list (list "short" "a" 3 "a")
+                         (list "exact width" "a猫" 3 "a猫")
+                         (list "wide grapheme" "a猫b" 3 "a…")
+                         (list "combining grapheme" (concatenate 'string combined "xy") 2
+                               (concatenate 'string combined "…"))
+                         (list "one cell" "abc" 1 "…")
+                         (list "zero cells" "abc" 0 "")
+                         (list "zero-width text" zero-width 0 zero-width)
+                         (list "negative width" "abc" -1 "")))
+      (destructuring-bind (name text width expected) entry
+        (check-equal name expected (clinedi:text-cell-ellipsize text width))))))
+
 (defun run-unicode-tests ()
   "Exercise grapheme boundaries, terminal widths, wrapping and sanitizing."
+  (run-text-cell-ellipsize-tests)
   (let* ((combined    (unicode-tests--string #x65 #x301))
          (modified    (unicode-tests--string #x1f44d #x1f3fd))
          (family      (unicode-tests--string

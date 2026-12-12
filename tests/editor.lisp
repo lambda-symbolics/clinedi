@@ -403,6 +403,25 @@
                           "Vertical movement must preserve Unicode cell columns."))
   nil)
 
+(defun editor-tests--test-row-boundaries ()
+  "Test that Home and End find editable boundaries on the current visual row."
+  (dolist (entry (list '("say user next" 8 2 6 4 8)
+                      '("abcdefghij" 5 2 5 5 9)
+                      '("abc  def" 5 2 6 3 8)
+                      (list (format nil "z~%猫e~c猫q~%tail" (code-char #x301)) 4 2 3 2 5)))
+    (destructuring-bind (text columns prompt-width cursor start end) entry
+      (let ((editor (make-line-editor :text text :cursor cursor)))
+        (line-editor-move-row-boundary editor :home :columns columns :prompt-width prompt-width)
+        (check-equal (format nil "Home in ~s" text) start (line-editor-cursor editor))
+        (line-editor-move-row-boundary editor :end :columns columns :prompt-width prompt-width)
+        (check-equal (format nil "End in ~s" text) end (line-editor-cursor editor)))))
+  (let ((editor (make-line-editor :text (format nil "abcd~%xy~%abcdef"))))
+    (line-editor-move-vertical editor -1 :columns 80)
+    (line-editor-move-row-boundary editor :end :columns 80)
+    (line-editor-move-vertical editor 1 :columns 80)
+    (check-equal "Down uses the new column after End" 10 (line-editor-cursor editor)))
+  nil)
+
 (defun editor-tests--test-actions ()
   "Test submission, line events, external actions, and end-of-input behavior."
   (let ((editor (make-line-editor :text "abc" :cursor 1)))
@@ -743,6 +762,7 @@
   (editor-tests--test-keymaps)
   (editor-tests--test-editing)
   (editor-tests--test-vertical-movement)
+  (editor-tests--test-row-boundaries)
   (editor-tests--test-history)
   (editor-tests--test-filtered-history)
   (editor-tests--test-paged-history)

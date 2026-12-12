@@ -235,7 +235,7 @@
                        (values text text '((4 8 :older)))))))
     (transcript-viewport-append page "original" "original" :tag :page :layout-function layout)
     (transcript-viewport-append viewport "abcdefgh" "abcdefgh" :tag :before
-                                :regions '((4 8 :before)))
+                                :regions                            '((4 8 :before)))
     (viewport-tests--append viewport "tail")
     (transcript-viewport-layout viewport 2)
     (transcript-viewport-selection-start viewport 2 1)
