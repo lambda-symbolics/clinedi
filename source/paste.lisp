@@ -31,6 +31,10 @@ quote or escape open, gives NIL."
                 (write-char character result))))
     (and (not quote) (not escaped-p) (get-output-stream-string result))))
 
+(defun paste--hex-digit (character)
+  "Return the value of an ASCII hexadecimal digit, or NIL."
+  (and (< (char-code character) 128) (digit-char-p character 16)))
+
 (defun paste--percent-decode (text)
   "Return TEXT with its %XX escapes decoded as UTF-8, or NIL when one is malformed."
   (let ((octets (make-array (length text) :element-type '(unsigned-byte 8) :fill-pointer 0))
@@ -39,15 +43,13 @@ quote or escape open, gives NIL."
           do (let ((character (char text index)))
                (cond
                  ((char= character #\%)
-                  (let ((value (and (<= (+ index 3) (length text))
-                                    (handler-case
-                                        (parse-integer text :start (1+ index) :end (+ index 3)
-                                                            :radix 16)
-                                      (parse-error ()
-                                        nil)))))
-                    (unless value
+                  (when (> (+ index 3) (length text))
+                    (return-from paste--percent-decode nil))
+                  (let ((high (paste--hex-digit (char text (1+ index))))
+                        (low  (paste--hex-digit (char text (+ index 2)))))
+                    (unless (and high low)
                       (return-from paste--percent-decode nil))
-                    (vector-push value octets)
+                    (vector-push (+ (* high 16) low) octets)
                     (incf index 3)))
                  ((< (char-code character) 128)
                   (vector-push (char-code character) octets)
