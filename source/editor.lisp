@@ -411,18 +411,18 @@ The newest entry is always kept."
   "Return the grapheme boundary at the start of the word before EDITOR's cursor."
   (let ((text   (line-editor-text editor))
         (cursor (line-editor-cursor editor)))
-    (labels ((previous-boundary ()
-               (grapheme-previous-boundary text cursor)))
-      (loop while (plusp cursor)
-            for previous = (previous-boundary)
-            while (line-editor--word-separator-p editor (char text previous))
-            do (setf cursor previous))
-      (loop while (plusp cursor)
-            for previous = (previous-boundary)
-            while (not (line-editor--word-separator-p
-                        editor (char text previous)))
-            do (setf cursor previous))
-      cursor)))
+    ;; Retain the last word start across trailing separators.
+    (loop with start = 0
+          with between-words-p = t
+          for index = 0 then (grapheme-next-boundary text index)
+          while (< index cursor)
+          do (cond
+               ((line-editor--word-separator-p editor (char text index))
+                (setf between-words-p t))
+               (between-words-p
+                (setf start index
+                      between-words-p nil)))
+          finally (return start))))
 
 (defun line-editor--word-end (editor)
   "Return the grapheme boundary at the end of the word after EDITOR's cursor."

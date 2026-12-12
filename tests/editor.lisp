@@ -136,6 +136,17 @@
     (editor-tests--event editor :word-left :continue)
     (editor-tests--assert (zerop (line-editor-cursor editor))
                           "Word-left must cross separating whitespace."))
+  (dolist (command '(:word-left :kill-word))
+    (let* ((word   (make-string 8000 :initial-element #\x))
+           (text   (format nil "a+~A~C  " word (code-char #x301)))
+           (editor (make-line-editor :text                  text
+                                     :word-delimiter-mode-p t
+                                     :word-delimiters       '(#\+))))
+      (editor-tests--event editor command :continue)
+      (editor-tests--assert
+       (and (= (line-editor-cursor editor) 2)
+            (string= (line-editor-text editor) (if (eq command :kill-word) "a+" text)))
+       "Backward word commands must skip trailing spaces and stop at delimiters.")))
   (let ((editor (make-line-editor :text "alpha:beta" :cursor 0)))
     (editor-tests--event editor :word-right :continue)
     (editor-tests--assert (= (line-editor-cursor editor) 10)
