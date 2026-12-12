@@ -304,7 +304,17 @@ through USELOCALE is safe. The cached locale is deliberately never freed."
 
 (defun unicode--grapheme-control-p (character)
   "True when CHARACTER forces a grapheme break."
-  (unicode--control-code-p (char-code character)))
+  ;; Grapheme_Cluster_Break=Control plus CR and LF. Cell width alone
+  ;; cannot distinguish format controls from extending characters.
+  (let ((code (char-code character)))
+    (or (unicode--control-code-p code)
+        (= code #xad) (= code #x61c) (= code #x180e) (= code #x200b)
+        (<= #x200e code #x200f) (<= #x2028 code #x202e)
+        (<= #x2060 code #x206f) (= code #xfeff)
+        (<= #xfff0 code #xfffb) (<= #x13430 code #x1343f)
+        (<= #x1bca0 code #x1bca3) (<= #x1d173 code #x1d17a)
+        (<= #xe0000 code #xe001f) (<= #xe0080 code #xe00ff)
+        (<= #xe01f0 code #xe0fff))))
 
 (defun unicode--grapheme-extend-p (character)
   "True when CHARACTER remains attached to a preceding grapheme."
