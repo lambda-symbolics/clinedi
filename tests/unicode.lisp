@@ -104,6 +104,12 @@
                  '("‹" 1)
                  (multiple-value-list
                   (text-cell-window "abc" 3 2)))
+    (let ((text (format nil "~A猫e~Cz" (make-string 4000 :initial-element #\x)
+                        (code-char #x301))))
+      (check-equal "window reserves the cursor cell after a wide marker and cluster"
+                   (list (format nil "猫猫e~Cz" (code-char #x301)) 5)
+                   (multiple-value-list
+                    (text-cell-window text 4002 6 :left-marker "猫"))))
 
     (check-equal "wrapping prefers word boundaries"
                  '("one two" "three")

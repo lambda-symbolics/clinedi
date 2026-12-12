@@ -582,28 +582,20 @@ the returned window."
   (let* ((available (max 1 maximum-cells))
          (safe-cursor
            (grapheme-boundary-at-or-after text (min cursor (length text))))
-         (start     0))
-    (loop while (< start safe-cursor)
-          for clipped-p = (plusp start)
-          for marker = (and clipped-p
-                            (text-cell-prefix left-marker available))
-          for marker-width = (if marker (text-cell-width marker) 0)
-          while (>= (+ marker-width
-                       (text-cell-width text :start start :end safe-cursor))
-                    available)
-          do (setf start (grapheme-next-boundary text start)))
-    (let* ((clipped-p     (plusp start))
-           (marker        (if clipped-p
-                              (text-cell-prefix left-marker available)
-                              ""))
-           (marker-width  (text-cell-width marker))
-           (content-width (max 0 (- available marker-width)))
-           (content       (text-cell-prefix text content-width :start start))
-           (cursor-column
-             (+ marker-width
-                (text-cell-width text :start start :end safe-cursor))))
-      (values (concatenate 'string marker content)
-              (min (1- available) cursor-column)))))
+         (width        (text-cell-width text :end safe-cursor))
+         (marker       (if (>= width available)
+                           (text-cell-prefix left-marker available)
+                           ""))
+         (marker-width (text-cell-width marker))
+         (budget       (- available marker-width))
+         (start        0))
+    ;; Reserve a cell for the cursor, subtracting each clipped cluster once.
+    (loop while (and (< start safe-cursor) (>= width budget))
+          for next = (grapheme-next-boundary text start)
+          do (decf width (grapheme-cell-width text start next))
+             (setf start next))
+    (values (concatenate 'string marker (text-cell-prefix text budget :start start))
+            (min (1- available) (+ marker-width width)))))
 
 
 ;;; Safe text and wrapping
