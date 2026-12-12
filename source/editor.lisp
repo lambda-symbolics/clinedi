@@ -287,9 +287,7 @@ The newest entry is always kept."
                                   (subseq text 0 cursor)
                                   inserted-text
                                   (subseq text cursor)))
-         (new-cursor (grapheme-boundary-at-or-after
-                      new-text
-                      (+ cursor (length inserted-text)))))
+         (new-cursor (+ cursor (length inserted-text))))
     (line-editor--set-state editor new-text new-cursor
                             :leave-history-p t))
   nil)
@@ -310,35 +308,63 @@ The newest entry is always kept."
               while (char= (char text position) #\\)
               count t)))
 
-(defun line-editor--insert-brace (editor character)
-  "Insert CHARACTER with pairing, or move over a matching closing brace."
+(defun line-editor--insert-paired-burst (editor inserted-text)
+  "Build the prefix and pending closers in typing order, then commit once."
   (let* ((text    (line-editor-text editor))
-         (cursor  (line-editor-cursor editor))
-         (closing (line-editor--closing-brace character)))
-    (cond
-      ((line-editor--escaped-p text cursor)
-       (line-editor--insert editor (string character)))
-      (closing
-       (line-editor--insert editor (coerce (list character closing) 'string))
-       (line-editor--set-cursor editor (1+ cursor)))
-      ((and (< cursor (length text))
-            (char= character (char text cursor)))
-       (line-editor--set-cursor editor (1+ cursor)))
-      (t
-       (line-editor--insert editor (string character)))))
-  nil)
+         (suffix  (line-editor-cursor editor))
+         (prefix  (make-array (+ (length text) (* 2 (length inserted-text)))
+                              :element-type 'character :fill-pointer suffix))
+         (pending nil)
+         (cluster (grapheme-previous-boundary text suffix)))
+    (replace prefix text :end2 suffix)
+    (labels ((peek-right ()
+               (or (first pending)
+                   (and (< suffix (length text)) (char text suffix))))
+
+             (skip-right ()
+               (if pending (pop pending) (incf suffix)))
+
+             (extends-p (index)
+               (and (plusp index)
+                    (unicode--grapheme-no-break-p prefix
+                                                  :cluster-start  cluster
+                                                  :previous-index (1- index)
+                                                  :current-index  index)))
+
+             (finish-cluster ()
+               ;; A typed span may join the suffix, e.g. a closer followed
+               ;; by a combining mark. Advance before processing the next key.
+               (loop for right = (peek-right)
+                     while right
+                     do (if (extends-p (vector-push right prefix))
+                            (skip-right)
+                            (progn (vector-pop prefix) (return))))))
+      (unicode--call-with-cell-locale
+       (lambda ()
+         (loop for character across inserted-text
+               for brace-p = (find character "()[]{}")
+               do (when brace-p
+                    (finish-cluster)
+                    (unless (line-editor--escaped-p prefix (length prefix))
+                      (let ((closing (line-editor--closing-brace character)))
+                        (cond (closing
+                               (push closing pending))
+                              ((eql character (peek-right))
+                               (skip-right))))))
+                  (let ((index (vector-push character prefix)))
+                    (unless (extends-p index)
+                      (setf cluster index)))
+                  (when brace-p
+                    (finish-cluster))))))
+    (line-editor--set-state editor
+                            (concatenate 'string prefix pending (subseq text suffix))
+                            (length prefix) :leave-history-p t)))
 
 (defun line-editor--insert-typed-text (editor inserted-text)
   "Insert typed text, including coalesced key bursts, with optional brace pairing."
-  (if (line-editor-auto-pair-p editor)
-      (loop with start = 0
-            for index from 0 below (length inserted-text)
-            for character = (char inserted-text index)
-            when (find character "()[]{}")
-              do (line-editor--insert editor (subseq inserted-text start index))
-                 (line-editor--insert-brace editor character)
-                 (setf start (1+ index))
-            finally (line-editor--insert editor (subseq inserted-text start)))
+  (if (and (line-editor-auto-pair-p editor)
+           (some (lambda (character) (find character "()[]{}")) inserted-text))
+      (line-editor--insert-paired-burst editor inserted-text)
       (line-editor--insert editor inserted-text))
   nil)
 
