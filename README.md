@@ -370,6 +370,14 @@ anchor. Supply replacement click regions alongside the new content. It returns t
 has been evicted. Use a checkpoint before replacement when publication may
 fail; rollback restores replacements and any evictions made afterward.
 
+To replace a range, call `transcript-viewport-splice` with the destination
+viewport, the first tag and a viewport that contains the replacement chunks.
+Use `:count` to specify how many chunks to remove. The default is one.
+Use zero to insert before the tag or an empty viewport to delete a range.
+The return values are true and the removed tags in transcript order, or
+`NIL` and `NIL` if the tag is missing. Only evictions due to the character
+limit result in calls to the eviction function.
+
 For history paging, call `transcript-viewport-prepend` with the active
 viewport and an older page rendered in another viewport. It copies the page,
 keeps the first visible row when possible and removes chunks from the newer

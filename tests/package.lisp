@@ -107,6 +107,7 @@
                 #:transcript-viewport-append
                 #:transcript-viewport-prepend
                 #:transcript-viewport-replace
+                #:transcript-viewport-splice
                 #:transcript-viewport-resize
                 #:transcript-viewport-layout
                 #:transcript-viewport-scroll

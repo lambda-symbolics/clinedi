@@ -271,68 +271,140 @@ EXTRA-ROWS has the same meaning as for TRANSCRIPT-VIEWPORT-LAYOUT."
 (defmethod transcript-viewport-replace ((viewport transcript-viewport) tag
                                         &key text display regions layout-function
                                         (source-characters 0))
-  "Replace TAG's chunk at its current width, preserving follow mode.
-
-Unchanged text retains exact character anchors. Changed text anchors scrolling
-at the chunk's first row and clears selections spanning it.
-Only the replacement is wrapped; other chunks retain their row objects.
-LAYOUT-FUNCTION and SOURCE-CHARACTERS have the same meaning as on append.
-Return true when TAG matched a resident chunk, NIL otherwise."
+  "Replace the chunk at TAG without changing the order of other chunks.
+Unchanged text retains character anchors. Changed text clears selections across
+that chunk and anchors scrolling at the first replacement row. Return true if
+TAG matched a resident chunk, NIL otherwise. Preserve follow mode."
   (check-type layout-function (or null function))
   (check-type source-characters (integer 0))
+  (let ((index (position tag (transcript-viewport--chunks viewport)
+                         :key #'viewport-chunk-tag :test #'equal)))
+    (when index
+      (nth-value 0
+        (viewport--splice-chunks
+         viewport :index index :count 1
+                  :inserted (vector (%make-viewport-chunk text display regions tag
+                                                         layout-function source-characters)))))))
+
+(defgeneric transcript-viewport-splice (viewport tag replacement &key count)
+  (:documentation
+   "Replace COUNT consecutive chunks starting at TAG with chunks from REPLACEMENT.
+COUNT defaults to one. Zero inserts before TAG. REPLACEMENT is a viewport whose
+chunks are copied at the destination width, including source callbacks and tags.
+Return true and the removed tags in transcript order, or NIL and NIL if TAG is
+absent. An empty replacement removes the range. Explicit removals do not invoke
+the eviction callback. Normal front eviction applies after insertion.
+Preserve follow mode and anchors outside the changed range. Unchanged text in a
+one-to-one replacement retains exact character anchors. Source layout failures
+leave the destination unchanged."))
+
+(define-condition viewport-splice-range-error (type-error)
+  ()
+  (:documentation "The splice count exceeds the resident chunks available at the target."))
+
+(defmethod transcript-viewport-splice ((viewport transcript-viewport) tag
+                                       (replacement transcript-viewport) &key (count 1))
+  "Splice copied chunks from REPLACEMENT at the resident TAG in VIEWPORT."
+  (check-type count (integer 0))
   (let* ((chunks (transcript-viewport--chunks viewport))
          (index  (position tag chunks :key #'viewport-chunk-tag :test #'equal)))
-    (when index
-      (let* ((number      (+ index (transcript-viewport--chunk-base viewport)))
-             (old-chunk   (aref chunks index))
-             (new-chunk   (%make-viewport-chunk text display regions tag
-                                               layout-function source-characters))
-             (changed-p   (not (string= (viewport-chunk-text old-chunk) text)))
-             (rows        (transcript-viewport--rows viewport))
-             (start       (or (position number rows :key #'viewport-row-chunk) (length rows)))
-             (end         (or (position-if (lambda (row) (> (viewport-row-chunk row) number))
-                                          rows :start start)
-                              (length rows)))
-             (replacement (viewport--wrap-chunk new-chunk number
-                                               (transcript-viewport-width viewport)))
-             (top         (transcript-viewport-top viewport))
-             (anchor      (and top (< top (length rows)) (aref rows top)))
-             (delta       (- (length replacement) (- end start)))
-             (old-length  (length rows)))
-        (setf (viewport-chunk-weight new-chunk)
-              (viewport--chunk-weight new-chunk replacement))
-        (when (plusp delta)
-          (dotimes (offset delta)
-            (vector-push-extend nil rows)))
-        (replace rows rows :start1 (+ end delta) :start2 end :end2 old-length)
-        (replace rows replacement :start1 start)
-        (when (minusp delta)
-          (viewport--clear-tail rows (+ old-length delta)))
-        (setf (aref chunks index) new-chunk)
-        (incf (transcript-viewport--weight viewport)
-              (- (viewport-chunk-weight new-chunk) (viewport-chunk-weight old-chunk)))
-        (when changed-p
-          (multiple-value-bind (selection-start selection-end) (viewport--selection-range viewport)
-            (when (and selection-start (<= (first selection-start) number (first selection-end)))
-              (transcript-viewport-selection-clear viewport))))
-        (when top
-          (setf (transcript-viewport-top viewport)
-                (cond
-                  ((>= top end)
-                   (+ top delta))
-                  ((and anchor (>= top start))
-                   (if changed-p
-                       start
-                       (+ start (or (position-if
-                                     (lambda (row)
-                                       (> (+ (viewport-row-offset row) (viewport-row-length row))
-                                          (viewport-row-offset anchor)))
-                                     replacement)
-                                    (max 0 (1- (length replacement)))))))
-                  (t
-                   top))))
-        (viewport--evict viewport)
-        t))))
+    (if index
+        (let ((available (- (length chunks) index))
+              (width     (transcript-viewport-width viewport)))
+          (unless (<= count available)
+            (error 'viewport-splice-range-error :datum count :expected-type `(integer 0 ,available)))
+          (viewport--splice-chunks
+           viewport :index index :count count
+                    :inserted (map 'vector
+                                   (if (= width (transcript-viewport-width replacement))
+                                       #'viewport--copy-chunk
+                                       (lambda (chunk) (viewport--layout-chunk chunk width)))
+                                   (transcript-viewport--chunks replacement))))
+        (values nil nil))))
+
+(defun viewport--splice-vector (vector &key start end replacement)
+  "Replace the range from START to END in adjustable VECTOR with REPLACEMENT."
+  (let* ((old-length (length vector))
+         (delta      (- (length replacement) (- end start))))
+    (dotimes (index (max 0 delta))
+      (vector-push-extend nil vector))
+    (replace vector vector :start1 (+ end delta) :start2 end :end2 old-length)
+    (replace vector replacement :start1 start)
+    (when (minusp delta)
+      (viewport--clear-tail vector (+ old-length delta)))))
+
+(defun viewport--splice-chunks (viewport &key index count inserted)
+  "Replace COUNT chunks at INDEX in VIEWPORT with prepared INSERTED chunks."
+  (let* ((chunks      (transcript-viewport--chunks viewport))
+         (rows        (transcript-viewport--rows viewport))
+         (number      (+ index (transcript-viewport--chunk-base viewport)))
+         (after       (+ number count))
+         (start       (or (position-if (lambda (row) (>= (viewport-row-chunk row) number)) rows)
+                          (length rows)))
+         (end         (or (position-if (lambda (row) (>= (viewport-row-chunk row) after)) rows :start start)
+                          (length rows)))
+         (replacement
+           (loop for chunk across inserted
+                 for chunk-number from number
+                 for wrapped = (viewport--wrap-chunk chunk chunk-number (transcript-viewport-width viewport))
+                 do (setf (viewport-chunk-weight chunk) (viewport--chunk-weight chunk wrapped))
+                 append wrapped))
+         (chunk-delta (- (length inserted) count))
+         (row-delta   (- (length replacement) (- end start)))
+         (changed-p   (not (and (zerop chunk-delta)
+                               (loop for chunk across inserted for old from index
+                                     always (string= (viewport-chunk-text chunk)
+                                                     (viewport-chunk-text (aref chunks old)))))))
+         (removed     (loop for old from index below (+ index count) collect (viewport-chunk-tag (aref chunks old))))
+         (weight      (- (loop for chunk across inserted sum (viewport-chunk-weight chunk))
+                         (loop for old from index below (+ index count) sum (viewport-chunk-weight (aref chunks old)))))
+         (top         (transcript-viewport-top viewport))
+         (anchor      (and top (< top (length rows)) (aref rows top))))
+    (multiple-value-bind (selection-start selection-end) (viewport--selection-range viewport)
+      (when (and changed-p selection-start
+                 (if (zerop count)
+                     (< (first selection-start) number (1+ (first selection-end)))
+                     (and (< (first selection-start) after) (>= (first selection-end) number))))
+        (transcript-viewport-selection-clear viewport)))
+    (unless (zerop chunk-delta)
+      (flet ((shift (position)
+               (when position
+                 (cons (+ (first position) (if (>= (first position) after) chunk-delta 0))
+                       (rest position)))))
+        (setf (transcript-viewport--selection-anchor viewport)
+              (shift (transcript-viewport--selection-anchor viewport))
+              (transcript-viewport--selection-head viewport)
+              (shift (transcript-viewport--selection-head viewport))))
+      (loop for offset from end below (length rows)
+            for row = (aref rows offset)
+            do (setf (aref rows offset)
+                     (%make-viewport-row (viewport-row-display row) (+ (viewport-row-chunk row) chunk-delta)
+                                         (viewport-row-offset row) (viewport-row-length row)))))
+    (viewport--splice-vector rows :start start :end end :replacement replacement)
+    (viewport--splice-vector chunks :start index :end (+ index count) :replacement inserted)
+    (incf (transcript-viewport--weight viewport) weight)
+    (when top
+      (setf (transcript-viewport-top viewport)
+            (min (max 0 (1- (length rows)))
+                 (cond
+                   ((>= top end)
+                    (+ top row-delta))
+                   ((and anchor (>= top start))
+                    (if changed-p
+                        start
+                        (+ start (or (position-if
+                                      (lambda (row)
+                                        (and (= (viewport-row-chunk row) (viewport-row-chunk anchor))
+                                             (or (and (zerop (viewport-row-length row))
+                                                      (= (viewport-row-offset row) (viewport-row-offset anchor)))
+                                                 (<= (viewport-row-offset row) (viewport-row-offset anchor)
+                                                     (1- (+ (viewport-row-offset row) (viewport-row-length row)))))))
+                                      replacement)
+                                     (max 0 (1- (length replacement)))))))
+                   (t
+                    top)))))
+    (viewport--evict viewport)
+    (values t removed)))
 
 (defun transcript-viewport-resize (viewport width)
   "Reflow VIEWPORT to WIDTH columns, keeping its first visible chunk in view.
