@@ -146,6 +146,10 @@ reverse video."
   "Return the plain text of VIEWPORT's resident chunk INDEX, oldest first."
   (viewport-chunk-text (aref (transcript-viewport--chunks viewport) index)))
 
+(defun transcript-viewport-chunk-tag (viewport index)
+  "Return the tag of resident chunk INDEX in VIEWPORT, oldest first."
+  (viewport-chunk-tag (aref (transcript-viewport--chunks viewport) index)))
+
 (defun transcript-viewport-resident-characters (viewport)
   "Return the characters VIEWPORT's resident chunks hold, rows included."
   (transcript-viewport--weight viewport))

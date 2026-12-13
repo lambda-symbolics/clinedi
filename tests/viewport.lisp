@@ -391,6 +391,11 @@
                        expected
                        (loop for index below (transcript-viewport-chunk-count viewport)
                              collect (transcript-viewport-chunk-text viewport index)))
+          (check-equal "splice exposes copied tags in resident chunk order"
+                       (append '(:a) (loop for index below (length inserted) collect index)
+                               (subseq '(:b :c :d :e) count))
+                       (loop for index below (transcript-viewport-chunk-count viewport)
+                             collect (clinedi:transcript-viewport-chunk-tag viewport index)))
           (check-equal "splice shifts an unaffected selection and scroll anchor without source replay"
                        '("ai" "tail" nil nil)
                        (list (transcript-viewport-selection-text viewport)
