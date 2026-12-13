@@ -596,7 +596,7 @@ the returned window."
   (check-type cursor (integer 0 *))
   (check-type maximum-cells integer)
   (check-type left-marker string)
-  (let* ((available (max 1 maximum-cells))
+  (let* ((available    (max 1 maximum-cells))
          (safe-cursor
            (grapheme-boundary-at-or-after text (min cursor (length text))))
          (width        (text-cell-width text :end safe-cursor))
