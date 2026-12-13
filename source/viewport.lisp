@@ -9,11 +9,12 @@
   "One appended transcript chunk with optional source-backed layout."
   (text "" :type string :read-only t)
   (display "" :type string :read-only t)
-  (regions nil :type list :read-only t)
+  (regions nil :type sequence :read-only t)
   (tag nil)
   (layout-function nil :type (or null function) :read-only t)
   (source-characters 0 :type (integer 0) :read-only t)
-  (weight 0 :type (integer 0)))
+  (weight 0 :type (integer 0))
+  (owned-p nil :type boolean))
 
 (defstruct (viewport-row
             (:constructor %make-viewport-row (display chunk offset length))
@@ -144,7 +145,8 @@ reverse video."
 
 (defun transcript-viewport-chunk-text (viewport index)
   "Return the plain text of VIEWPORT's resident chunk INDEX, oldest first."
-  (viewport-chunk-text (aref (transcript-viewport--chunks viewport) index)))
+  (let ((chunk (aref (transcript-viewport--chunks viewport) index)))
+    (viewport--expose-text chunk)))
 
 (defun transcript-viewport-chunk-tag (viewport index)
   "Return the tag of resident chunk INDEX in VIEWPORT, oldest first."
@@ -242,8 +244,16 @@ EXTRA-ROWS has the same meaning as for TRANSCRIPT-VIEWPORT-LAYOUT."
                    (push (viewport-chunk-tag original) discarded)
                    (let* ((chunk      (if same-width (viewport--copy-chunk original)
                                           (viewport--layout-chunk original width)))
-                          (chunk-rows (viewport--wrap-chunk chunk number width)))
-                     (setf (viewport-chunk-weight chunk) (viewport--chunk-weight chunk chunk-rows))
+                          (chunk-rows (if same-width
+                                          (viewport--copy-rows
+                                           (transcript-viewport--rows prefix) (- base (transcript-viewport--chunk-base prefix))
+                                           :start (viewport--row-bound (transcript-viewport--rows prefix)
+                                                                       (+ (transcript-viewport--chunk-base prefix) (- number base)))
+                                           :end   (viewport--row-bound (transcript-viewport--rows prefix)
+                                                                       (+ (transcript-viewport--chunk-base prefix) (- number base) 1)))
+                                          (viewport--wrap-chunk chunk number width))))
+                     (unless same-width
+                       (setf (viewport-chunk-weight chunk) (viewport--chunk-weight chunk chunk-rows)))
                      (when (keep chunk)
                        (push (viewport-chunk-tag chunk) added)
                        (dolist (row chunk-rows)
@@ -269,26 +279,36 @@ EXTRA-ROWS has the same meaning as for TRANSCRIPT-VIEWPORT-LAYOUT."
     (values viewport (nreverse added) (nreverse discarded))))
 
 (defgeneric transcript-viewport-replace
-    (viewport tag &key text display regions layout-function source-characters)
+    (viewport tag &key text display regions layout-function source-characters start)
   (:documentation "Replace the resident chunk identified by TAG."))
 
 (defmethod transcript-viewport-replace ((viewport transcript-viewport) tag
                                         &key text display regions layout-function
-                                        (source-characters 0))
-  "Replace the chunk at TAG without changing the order of other chunks.
+                                        (source-characters 0) start)
+  "Replace the chunk at TAG and return true if TAG is resident.
 Unchanged text retains character anchors. Changed text clears selections across
-that chunk and anchors scrolling at the first replacement row. Return true if
-TAG matched a resident chunk, NIL otherwise. Preserve follow mode."
+that chunk. Preserve follow mode.
+
+If START is supplied, TEXT, DISPLAY and REGIONS describe only the new suffix.
+START is a plain character offset after a newline, or zero. The caller must
+provide an independently styled suffix at a reset style boundary. Regions must
+be ordered and non-overlapping. Cuts through regions are rejected. Rows before
+START are reused. Scrolling inside the changed suffix moves to the first new row."
   (check-type layout-function (or null function))
   (check-type source-characters (integer 0))
+  (check-type start (or null (integer 0)))
   (let ((index (position tag (transcript-viewport--chunks viewport)
                          :key #'viewport-chunk-tag :test #'equal)))
     (when index
-      (nth-value 0
-        (viewport--splice-chunks
-         viewport :index index :count 1
-                  :inserted (vector (%make-viewport-chunk text display regions tag
-                                                         layout-function source-characters)))))))
+      (if start
+          (viewport--replace-suffix viewport :index index :start start :text text :display display
+                                            :regions regions :layout-function layout-function
+                                            :source-characters source-characters)
+          (nth-value 0
+            (viewport--splice-chunks
+             viewport :index index :count 1
+                      :inserted (vector (%make-viewport-chunk text display regions tag
+                                                             layout-function source-characters))))))))
 
 (defgeneric transcript-viewport-splice (viewport tag replacement &key count)
   (:documentation
@@ -313,17 +333,23 @@ leave the destination unchanged."))
   (let* ((chunks (transcript-viewport--chunks viewport))
          (index  (position tag chunks :key #'viewport-chunk-tag :test #'equal)))
     (if index
-        (let ((available (- (length chunks) index))
-              (width     (transcript-viewport-width viewport)))
+        (let* ((available  (- (length chunks) index))
+               (width      (transcript-viewport-width viewport))
+               (same-width (= width (transcript-viewport-width replacement))))
           (unless (<= count available)
             (error 'viewport-splice-range-error :datum count :expected-type `(integer 0 ,available)))
-          (viewport--splice-chunks
-           viewport :index index :count count
-                    :inserted (map 'vector
-                                   (if (= width (transcript-viewport-width replacement))
-                                       #'viewport--copy-chunk
-                                       (lambda (chunk) (viewport--layout-chunk chunk width)))
-                                   (transcript-viewport--chunks replacement))))
+          (let ((inserted (map 'vector
+                               (if same-width #'viewport--copy-chunk
+                                   (lambda (chunk) (viewport--layout-chunk chunk width)))
+                               (transcript-viewport--chunks replacement))))
+            (if same-width
+                (viewport--splice-chunks
+                 viewport :index index :count count :inserted inserted
+                          :wrapped (viewport--copy-rows
+                                    (transcript-viewport--rows replacement)
+                                    (- (+ index (transcript-viewport--chunk-base viewport))
+                                       (transcript-viewport--chunk-base replacement))))
+                (viewport--splice-chunks viewport :index index :count count :inserted inserted))))
         (values nil nil))))
 
 (defun viewport--splice-vector (vector &key start end replacement)
@@ -337,28 +363,30 @@ leave the destination unchanged."))
     (when (minusp delta)
       (viewport--clear-tail vector (+ old-length delta)))))
 
-(defun viewport--splice-chunks (viewport &key index count inserted)
-  "Replace COUNT chunks at INDEX in VIEWPORT with prepared INSERTED chunks."
+(defun viewport--splice-chunks (viewport &key index count inserted row-start
+                                         (wrapped nil wrapped-p) (changed-p nil changed-supplied-p))
+  "Replace COUNT chunks at INDEX in VIEWPORT with prepared INSERTED chunks.
+WRAPPED is a list of prepared rows. ROW-START is the first row to replace.
+An explicit CHANGED-P replaces the text comparison."
   (let* ((chunks      (transcript-viewport--chunks viewport))
          (rows        (transcript-viewport--rows viewport))
          (number      (+ index (transcript-viewport--chunk-base viewport)))
          (after       (+ number count))
-         (start       (or (position-if (lambda (row) (>= (viewport-row-chunk row) number)) rows)
-                          (length rows)))
-         (end         (or (position-if (lambda (row) (>= (viewport-row-chunk row) after)) rows :start start)
-                          (length rows)))
-         (replacement
-           (loop for chunk across inserted
-                 for chunk-number from number
-                 for wrapped = (viewport--wrap-chunk chunk chunk-number (transcript-viewport-width viewport))
-                 do (setf (viewport-chunk-weight chunk) (viewport--chunk-weight chunk wrapped))
-                 append wrapped))
+         (start       (or row-start (viewport--row-bound rows number)))
+         (end         (viewport--row-bound rows after))
+         (replacement (if wrapped-p wrapped
+                          (loop for chunk across inserted
+                                for chunk-number from number
+                                for wrapped = (viewport--wrap-chunk chunk chunk-number (transcript-viewport-width viewport))
+                                do (setf (viewport-chunk-weight chunk) (viewport--chunk-weight chunk wrapped))
+                                append wrapped)))
          (chunk-delta (- (length inserted) count))
          (row-delta   (- (length replacement) (- end start)))
-         (changed-p   (not (and (zerop chunk-delta)
-                               (loop for chunk across inserted for old from index
-                                     always (string= (viewport-chunk-text chunk)
-                                                     (viewport-chunk-text (aref chunks old)))))))
+         (changed-p   (if changed-supplied-p changed-p
+                          (not (and (zerop chunk-delta)
+                                    (loop for chunk across inserted for old from index
+                                          always (string= (viewport-chunk-text chunk)
+                                                          (viewport-chunk-text (aref chunks old))))))))
          (removed     (loop for old from index below (+ index count) collect (viewport-chunk-tag (aref chunks old))))
          (weight      (- (loop for chunk across inserted sum (viewport-chunk-weight chunk))
                          (loop for old from index below (+ index count) sum (viewport-chunk-weight (aref chunks old)))))
@@ -519,8 +547,8 @@ when a row was found."
     (labels ((accepted-p (index)
                (let ((row (aref rows index)))
                  (funcall predicate
-                          (viewport-chunk-text (viewport--row-chunk viewport row))
-                          (viewport-row-offset row))))
+                         (viewport--expose-text (viewport--row-chunk viewport row))
+                         (viewport-row-offset row))))
 
              (above (index)
                (loop for candidate from (1- index) downto 0
@@ -598,7 +626,7 @@ section was found, NIL without moving otherwise."
           for start = row
           for end = nil
           for accepted-p = (funcall predicate (viewport-chunk-tag chunk)
-                                             (viewport-chunk-text chunk))
+                                           (viewport--expose-text chunk))
           do (loop while (and (< row (length rows))
                               (= (viewport-row-chunk (aref rows row)) number))
                    do (when (and accepted-p (plusp (viewport-row-length (aref rows row))))
@@ -644,10 +672,10 @@ the wrapped rows, outside the layout, or beyond a row's last cell return NIL."
              (end    (min (length text) (+ start (viewport-row-length anchor))))
              (index  (viewport--column-character-index text column :start start :end end)))
         (when index
-          (values (loop for (region-start region-end action) in (viewport-chunk-regions chunk)
-                        when (and (<= region-start index) (< index region-end))
-                          return action)
-                  text
+          (values (third (find-if (lambda (region)
+                                    (and (<= (first region) index) (< index (second region))))
+                                  (viewport-chunk-regions chunk)))
+                  (viewport--expose-text chunk)
                   index))))))
 
 ;;; Selection
@@ -828,6 +856,7 @@ selection instead of breaking it."
 
 (defun viewport--copy-chunk (chunk)
   "Copy mutable state of CHUNK while retaining its immutable contents."
+  (setf (viewport-chunk-owned-p chunk) nil)
   (let ((copy (%make-viewport-chunk (viewport-chunk-text chunk)
                                     (viewport-chunk-display chunk)
                                     (viewport-chunk-regions chunk)
@@ -886,14 +915,17 @@ Discarded chunks and rows release their storage."
   (aref (transcript-viewport--chunks viewport)
         (- (viewport-row-chunk row) (transcript-viewport--chunk-base viewport))))
 
-(defun viewport--chunk-weight (chunk rows)
-  "Return the characters CHUNK and its wrapped ROWS hold, counting each click region."
+(defun viewport--chunk-content-weight (chunk)
+  "Return the character charge of CHUNK without wrapped rows."
   (+ (length (viewport-chunk-text chunk))
      (viewport-chunk-source-characters chunk)
      (length (viewport-chunk-display chunk))
-     (* 16 (length (viewport-chunk-regions chunk)))
-     (loop for row in rows
-           sum (+ 8 (length (viewport-row-display row))))))
+     (* 16 (length (viewport-chunk-regions chunk)))))
+
+(defun viewport--chunk-weight (chunk rows)
+  "Return the character charge of CHUNK and wrapped ROWS."
+  (+ (viewport--chunk-content-weight chunk)
+     (loop for row in rows sum (+ 8 (length (viewport-row-display row))))))
 
 (defun viewport--clear-tail (vector start)
   "Shorten adjustable VECTOR to START elements, releasing the references past it."
@@ -1000,3 +1032,134 @@ are never returned; a column past the row's last cell returns NIL."
              (return index))
            (incf cells width)
         finally (return nil)))
+
+(defun viewport--expose-text (chunk)
+  "Return the plain text of CHUNK without exposing owned mutable storage."
+  (setf (viewport-chunk-owned-p chunk) nil)
+  (viewport-chunk-text chunk))
+
+(defun viewport--row-bound (rows number &optional (offset 0))
+  "Return the first index in ROWS at or after chunk NUMBER and plain OFFSET."
+  (loop with low = 0
+        with high = (length rows)
+        while (< low high)
+        do (let* ((middle (floor (+ low high) 2))
+                  (row    (aref rows middle)))
+             (if (or (< (viewport-row-chunk row) number)
+                     (and (= (viewport-row-chunk row) number) (< (viewport-row-offset row) offset)))
+                 (setf low (1+ middle))
+                 (setf high middle)))
+        finally (return low)))
+
+(defun viewport--copy-rows (rows delta &key (start 0) (end (length rows)))
+  "Copy ROWS from START to END and add DELTA to the chunk numbers."
+  (loop for index from start below end
+        for row = (aref rows index)
+        collect (%make-viewport-row (viewport-row-display row) (+ (viewport-row-chunk row) delta)
+                                    (viewport-row-offset row) (viewport-row-length row))))
+
+(define-condition viewport-suffix-boundary-error (error)
+  ((start
+    :initarg       :start
+    :reader        viewport-suffix-boundary-error-start
+    :documentation "The rejected plain character offset.")
+   (reason
+    :initarg       :reason
+    :reader        viewport-suffix-boundary-error-reason
+    :documentation "The failed suffix boundary requirement."))
+  (:report (lambda (condition stream)
+             (format stream "Cannot replace the suffix at offset ~D: ~A."
+                     (viewport-suffix-boundary-error-start condition)
+                     (viewport-suffix-boundary-error-reason condition))))
+  (:documentation "A suffix replacement has an invalid plain, display or region boundary."))
+
+(defun viewport--ordered-regions-p (regions text-length)
+  "Return true if REGIONS are ordered non-overlapping triples within TEXT-LENGTH."
+  (and (viewport--valid-regions-p regions text-length)
+       (loop with end = 0
+             for region in regions
+             always (prog1 (<= end (first region)) (setf end (second region))))))
+
+(defun viewport--suffix-display-start (chunk start)
+  "Return the display offset at plain START by scanning the discarded suffix of CHUNK."
+  (if (zerop start)
+      0
+      (let ((text    (viewport-chunk-text chunk))
+            (display (viewport-chunk-display chunk)))
+        (loop with end = (length display)
+              repeat (1+ (count #\Newline text :start start))
+              do (setf end (or (position #\Newline display :end end :from-end t)
+                              (error 'viewport-suffix-boundary-error :start start
+                                     :reason                                "the display has no matching newline")))
+              finally (return (1+ end))))))
+
+(defun viewport--tail-buffer (sequence start suffix &key owned-p (element-type t))
+  "Replace SEQUENCE after START with SUFFIX in owned storage that grows geometrically."
+  (let* ((end    (+ start (length suffix)))
+         (buffer (if (and owned-p (<= end (array-total-size sequence))) sequence
+                     (let ((copy (make-array (max 64 end (* 2 (length sequence)))
+                                             :element-type element-type :adjustable t :fill-pointer end)))
+                       (replace copy sequence :end2 start)
+                       copy))))
+    (unless (eq element-type 'character)
+      (fill buffer nil :start start))
+    (setf (fill-pointer buffer) end)
+    (replace buffer suffix :start1 start)
+    buffer))
+
+(defun viewport--replace-suffix (viewport &key index start text display regions layout-function source-characters)
+  "Replace the suffix at plain START of resident chunk INDEX in VIEWPORT.
+Validate the boundary and wrap the new suffix before changing resident storage."
+  (let* ((old         (aref (transcript-viewport--chunks viewport) index))
+         (plain       (viewport-chunk-text old))
+         (owned-p     (viewport-chunk-owned-p old))
+         (old-regions (viewport-chunk-regions old)))
+    (check-type text string)
+    (check-type display string)
+    (unless (and (<= start (length plain))
+                 (or (zerop start) (char= (char plain (1- start)) #\Newline)))
+      (error 'viewport-suffix-boundary-error :start start :reason "the cut must follow a plain newline"))
+    (unless (and (viewport--ordered-regions-p regions (length text))
+                 (or owned-p (viewport--ordered-regions-p (coerce old-regions 'list) (length plain))))
+      (error 'viewport-suffix-boundary-error :start start :reason "regions must be ordered and non-overlapping"))
+    (let* ((old-regions   (coerce old-regions 'vector))
+           (region-start  (loop for end from (length old-regions) downto 0
+                                while (and (plusp end) (>= (first (aref old-regions (1- end))) start))
+                                finally (return end)))
+           (display-start (viewport--suffix-display-start old start)))
+      (when (and (plusp region-start) (> (second (aref old-regions (1- region-start))) start))
+        (error 'viewport-suffix-boundary-error :start start :reason "the cut crosses a click region"))
+      (unless (string= plain (ansi-strip (subseq (viewport-chunk-display old) display-start)) :start1 start)
+        (error 'viewport-suffix-boundary-error :start start :reason "the display cut does not match the plain suffix"))
+      (let* ((rows           (transcript-viewport--rows viewport))
+             (number         (+ index (transcript-viewport--chunk-base viewport)))
+             (row-start      (viewport--row-bound rows number start))
+             (row-end        (viewport--row-bound rows (1+ number)))
+             (wrapped        (viewport--wrap-chunk (%make-viewport-chunk text display nil nil)
+                                                   number (transcript-viewport-width viewport)))
+             (replacement    (unless (and (plusp start) (zerop (length text)))
+                               (loop for row in wrapped
+                                     collect (%make-viewport-row (viewport-row-display row) number
+                                                                 (+ start (viewport-row-offset row))
+                                                                 (viewport-row-length row)))))
+             (changed-p      (not (string= plain text :start1 start)))
+             (old-weight     (viewport--chunk-content-weight old))
+             (removed-weight (loop for index from row-start below row-end
+                                   for row = (aref rows index)
+                                   sum (+ 8 (length (viewport-row-display row)))))
+             (new-regions    (map 'vector (lambda (region)
+                                            (list (+ start (first region)) (+ start (second region)) (third region)))
+                                  regions))
+             (chunk          (%make-viewport-chunk
+                               (viewport--tail-buffer plain start text :owned-p owned-p :element-type 'character)
+                               (viewport--tail-buffer (viewport-chunk-display old) display-start display
+                                                      :owned-p owned-p :element-type 'character)
+                               (viewport--tail-buffer old-regions region-start new-regions :owned-p owned-p)
+                               (viewport-chunk-tag old) layout-function source-characters)))
+        (setf (viewport-chunk-owned-p chunk) t
+              (viewport-chunk-weight chunk)
+              (+ (- (viewport-chunk-weight old) old-weight removed-weight)
+                 (viewport--chunk-weight chunk replacement)))
+        (nth-value 0
+          (viewport--splice-chunks viewport :index index :count 1 :inserted (vector chunk)
+                                           :row-start row-start :wrapped replacement :changed-p changed-p))))))

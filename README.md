@@ -366,11 +366,16 @@ pointer's direction and `transcript-viewport-selection-autoscroll` to move
 one row and extend the selection. The caller schedules each step.
 `transcript-viewport-checkpoint` and `-rollback` undo appends and scrolling
 when painting fails.
-`transcript-viewport-replace` replaces a resident chunk by its `EQUAL` tag,
-wraps only the replacement's text and display, and preserves its tag and scroll
-anchor. Supply replacement click regions alongside the new content. It returns true when the tag is resident and NIL when it is missing or
-has been evicted. Use a checkpoint before replacement when publication may
-fail; rollback restores replacements and any evictions made afterward.
+Use `transcript-viewport-replace` to replace a resident chunk by its `EQUAL`
+tag. Supply the new text, display and click regions. The return value is true
+if the tag is resident and `NIL` otherwise. Take a checkpoint before you
+publish the replacement so you can undo it and any evictions if painting fails.
+
+For streaming output, pass `:start` and supply only the new suffix. Count plain
+characters from zero. Cut at zero or just after a newline where the style has
+been reset. Use independent styles and relative click offsets in the suffix.
+Both sets of regions must be in order and must not overlap. If the cut falls
+inside a region, replace the whole chunk instead.
 
 To replace a range, call `transcript-viewport-splice` with the destination
 viewport, the first tag and a viewport that contains the replacement chunks.

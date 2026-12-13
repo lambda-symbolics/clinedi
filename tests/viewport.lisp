@@ -510,6 +510,7 @@
   (viewport-tests--splice)
   (viewport-tests--splice-boundaries)
   (viewport-tests--tagged-jump)
+  (viewport-tests--suffix)
   (viewport-tests--selection-autoscroll)
   (let ((viewport (make-transcript-viewport :width 6)))
     (viewport-tests--append viewport (format nil "abcdefghij~%"))
@@ -762,3 +763,100 @@
                                                       :display "tail replaced")
                          (transcript-viewport-chunk-text viewport 3))))
    (values)))
+
+(defun viewport-tests--suffix ()
+  "Test that suffix replacement reuses prefix rows and preserves published text and checkpoints."
+  (let* ((viewport (make-transcript-viewport :width 20))
+         (page     (make-transcript-viewport :width 20))
+         (prefix   (format nil "head~%"))
+         (original (format nil "head~%old~%"))
+         (styled   (format nil "~C[31mhead~C[0m~%old~%" (code-char 27) (code-char 27)))
+         (suffix   (format nil "new~%more~%"))
+         (wrapped  nil)
+         (wrap     (symbol-function 'clinedi::viewport--wrap-chunk)))
+    (transcript-viewport-append viewport "resident" "resident" :tag :before)
+    (transcript-viewport-append viewport original styled :tag :active :regions '((0 4 :head) (5 8 :old)))
+    (transcript-viewport-append viewport "after" "after" :tag :after)
+    (transcript-viewport-append page "page" "page" :tag :page)
+    (transcript-viewport-layout viewport 4)
+    (transcript-viewport-selection-start viewport 1 4)
+    (transcript-viewport-selection-extend viewport 3 4)
+    (setf (transcript-viewport-top viewport) 1)
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'clinedi::viewport--wrap-chunk)
+                 (lambda (chunk index width)
+                   (push (clinedi::viewport-chunk-text chunk) wrapped)
+                   (funcall wrap chunk index width)))
+           (transcript-viewport-replace viewport :active :start (length prefix)
+                                        :text suffix :display suffix :regions '((0 3 :new) (4 8 :more)))
+           (check-equal "The prefix anchor and an unrelated selection survive suffix replacement."
+                        '(1 "aft")
+                        (list (transcript-viewport-top viewport) (transcript-viewport-selection-text viewport)))
+           (transcript-viewport-splice viewport :after page)
+           (transcript-viewport-prepend viewport page)
+           (check-equal "Only the new suffix is wrapped during replacement and same-width page insertion."
+                        (list suffix) wrapped))
+      (setf (symbol-function 'clinedi::viewport--wrap-chunk) wrap))
+    (check-equal "The original input is unchanged after the first suffix update."
+                 (format nil "head~%old~%") original)
+    (let* ((before     (transcript-viewport-chunk-text viewport 2))
+           (rows       (viewport-tests--rows viewport))
+           (weight     (transcript-viewport-resident-characters viewport))
+           (checkpoint (transcript-viewport-checkpoint viewport)))
+      (dolist (case (list (list 1 "bad" "bad" nil)
+                         (list 5 "bad" "wrong" nil)
+                         (list 5 "x" "x" '((0 2 :bad)))
+                         (list 5 "abc" "abc" '((1 3 :a) (0 1 :b)))))
+        (destructuring-bind (start text display regions) case
+          (check-equal "Invalid suffix input is rejected before publication." t
+                       (handler-case
+                           (progn (transcript-viewport-replace viewport :active :start start
+                                                               :text text :display display :regions regions) nil)
+                         (error () t)))))
+      (check-equal "Failed validation preserves text, styled rows and character charges."
+                   (list before rows weight)
+                   (list (transcript-viewport-chunk-text viewport 2) (viewport-tests--rows viewport)
+                         (transcript-viewport-resident-characters viewport)))
+      (transcript-viewport-replace viewport :active :start 5 :text (format nil "x~%") :display (format nil "x~%"))
+      (transcript-viewport-replace viewport :active :start 5 :text suffix :display suffix)
+      (check-equal "A published text view is unchanged after later suffix updates."
+                   (concatenate 'string prefix suffix) before)
+      (transcript-viewport-rollback viewport checkpoint)
+      (check-equal "Rollback restores suffix text, regions, styled rows and character charges."
+                   (list before rows weight)
+                   (list (transcript-viewport-chunk-text viewport 2) (viewport-tests--rows viewport)
+                         (transcript-viewport-resident-characters viewport)))
+      (setf (transcript-viewport-top viewport) 0)
+      (transcript-viewport-layout viewport 6)
+      (check-equal "A restored suffix region is clickable at the original plain offset."
+                   :new (transcript-viewport-hit viewport 1 4))
+      (transcript-viewport-replace viewport :active :start (length before) :text "" :display "")
+      (check-equal "An empty suffix at the end adds no row." rows (viewport-tests--rows viewport))
+      (transcript-viewport-replace viewport :active :start 0 :text "zero" :display "zero")
+      (check-equal "A zero offset replaces the full chunk." "zero" (transcript-viewport-chunk-text viewport 2))
+      (transcript-viewport-replace viewport :active :text original :display styled :regions '((0 8 :cross)))
+      (check-equal "A cut through a region is rejected." t
+                   (handler-case
+                       (progn (transcript-viewport-replace viewport :active :start 5 :text suffix :display suffix) nil)
+                     (clinedi::viewport-suffix-boundary-error () t)))))
+  (let* ((evicted  nil)
+         (viewport (make-transcript-viewport :width 20 :character-limit 120
+                                             :evict-function (lambda (tag) (push tag evicted))))
+         (fresh    (make-transcript-viewport :width 20))
+         (start    5)
+         (suffix   (format nil "row~%tail~%")))
+    (transcript-viewport-append viewport "older" "older" :tag :older)
+    (transcript-viewport-append viewport (format nil "head~%tail~%") (format nil "head~%tail~%") :tag :active)
+    (loop repeat 20
+          do (transcript-viewport-replace viewport :active :start start :text suffix :display suffix)
+             (incf start 4))
+    (let ((text (with-output-to-string (stream)
+                  (format stream "head~%")
+                  (loop repeat 20 do (format stream "row~%"))
+                  (format stream "tail~%"))))
+      (transcript-viewport-append fresh text text)
+      (check-equal "Growth evicts older chunks and charges the retained rows like a full render."
+                   (list '(:older) 1 text (transcript-viewport-resident-characters fresh))
+                   (list evicted (transcript-viewport-chunk-count viewport)
+                         (transcript-viewport-chunk-text viewport 0) (transcript-viewport-resident-characters viewport))))))
