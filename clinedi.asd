@@ -22,6 +22,7 @@
                   (:file "input-pump")
                   (:file "paste")
                   (:file "transport")
+                  (:file "terminal-state")
                   (:file "terminal-size")
                   (:file "render")
                   (:file "live-region")

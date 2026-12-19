@@ -59,11 +59,17 @@ buffer."
     (or (< code 32) (<= 127 code 159))))
 
 (defvar *input-defer-event-tag* nil
-  "The tag to throw to before decoding a paste during a try-read.")
+  "The tag to throw to when the current try-read cannot finish.")
+
+(defvar *input-resumable-p* nil
+  "Whether a try-read can retry the same event when more input arrives.")
+
+(defvar *input-state-fence-p* nil
+  "Whether an Escape may start a pending terminal state reply.")
 
 (defun input--read-bracketed-paste (stream)
   "Read a complete bracketed-paste payload from STREAM."
-  (when *input-defer-event-tag*
+  (when (and *input-defer-event-tag* (not *input-resumable-p*))
     (throw *input-defer-event-tag* ':deferred))
   (let ((payload (make-string-output-stream))
         (matched 0)
@@ -349,8 +355,13 @@ Return NIL for malformed input or unrequested extra fields."
               (t
                :ignore))))))))
 
+(defvar *input-state-report-handler* nil
+  "The handler for CSI reports requested by the current terminal transport.")
+
 (defun input--csi-event (body stream)
   "Decode a CSI sequence BODY, reading paste payloads from STREAM."
+  (when *input-state-report-handler*
+    (funcall *input-state-report-handler* body))
   (cond
     ((string= body "Z")
      :complete-previous)
@@ -362,47 +373,59 @@ Return NIL for malformed input or unrequested extra fields."
      (input--csi-key-event body))))
 
 (defun input--read-csi (stream)
-  "Read and decode the body of one CSI sequence from STREAM."
+  "Decode one CSI body. Return an interrupting character to STREAM for the next event."
   (let ((body (make-string-output-stream)))
     (loop for character = (read-char stream nil nil)
-          do (cond ((null character)
-                    (return :ignore))
-                   (t
-                    (write-char character body)
-                    (let ((code (char-code character)))
-                      (when (<= #x40 code #x7e)
-                        (return
-                          (input--csi-event
-                           (get-output-stream-string body) stream)))))))))
+          while character
+          for code = (char-code character)
+          do (cond
+               ((<= #x40 code #x7e)
+                (write-char character body)
+                (return (input--csi-event (get-output-stream-string body) stream)))
+               ((<= #x20 code #x3f)
+                (write-char character body))
+               (t
+                (unread-char character stream)
+                (return :ignore)))
+          finally (return :ignore))))
+
+(defun input--read-ss3 (stream)
+  "Decode an SS3 key without consuming an interrupting control."
+  (let ((character (read-char stream nil nil)))
+    (case character
+      (#\A
+       :up)
+      (#\B
+       :down)
+      (#\C
+       :right)
+      (#\D
+       :left)
+      (#\H
+       :home)
+      (#\F
+       :end)
+      (t
+       (when (and character (input--terminal-control-p character))
+         (unread-char character stream))
+       :ignore))))
 
 (defun input--read-escape (stream escape-delay)
-  "Read an escape sequence from STREAM, waiting ESCAPE-DELAY seconds."
-  (let ((first (or (read-char-no-hang stream nil nil)
-                   (progn
-                     (when (plusp escape-delay)
-                       (sleep escape-delay))
-                     (read-char-no-hang stream nil nil)))))
+  "Decode an Escape prefix. Only use ESCAPE-DELAY when no state reply is pending."
+  (let ((first (if *input-state-fence-p*
+                   (read-char stream nil nil)
+                   (or (read-char-no-hang stream nil nil)
+                       (progn
+                         (when (plusp escape-delay)
+                           (sleep escape-delay))
+                         (read-char-no-hang stream nil nil))))))
     (case first
       ((nil)
        :escape)
       (#\[
        (input--read-csi stream))
       (#\O
-       (case (read-char stream nil nil)
-         (#\A
-          :up)
-         (#\B
-          :down)
-         (#\C
-          :right)
-         (#\D
-          :left)
-         (#\H
-          :home)
-         (#\F
-          :end)
-         (t
-          :ignore)))
+       (input--read-ss3 stream))
       ((#\b #\B)
        :word-left)
       ((#\d #\D)
@@ -414,6 +437,8 @@ Return NIL for malformed input or unrequested extra fields."
       ((#\newline #\return)
        :insert-newline)
       (t
+       (when (or *input-state-fence-p* (input--terminal-control-p first))
+         (unread-char first stream))
        :escape))))
 
 (defun read-event (&key (stream *standard-input*) (escape-delay 0.002))

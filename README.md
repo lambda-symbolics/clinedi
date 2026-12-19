@@ -70,6 +70,35 @@ shutdown attempts every cleanup and reports the first failure as `terminal-error
 For another native backend, implement `terminal-capture-input-mode`,
 `terminal-activate-input-mode`, and `terminal-restore-input-mode` on a subclass.
 
+For fullscreen output, call `terminal-enter-alternate-screen` after startup.
+A return value of `:pending` means you must continue reading events. Check the
+status again after each `:terminal-state-changed` event. Use
+`frame-painter-paint` with `:terminal` only after `:active`. If you receive
+`:unsupported`, no screen is available. Call `terminal-leave-alternate-screen`
+on exit, even if acquisition is pending. You can acquire another screen in the
+same session. Invalidate the painter before drawing on it.
+
+Use the same terminal object and serialize reads, writes, and lifecycle calls.
+The terminal must deliver report replies before the primary DA reply that ends
+each batch. Clinedi waits for that reply before issuing another batch, even
+after cancellation or restart on the same object. Without the reply,
+acquisition can remain pending. A query write or flush failure signals
+`terminal-error`. Clinedi cannot tell whether the terminal will reply, so
+restart and line reads fail on that object. Use a fresh transport with a
+separate input stream. Do not hand input to another reader while a reply may
+still arrive. Fallback and concealed line reads signal `terminal-error` before
+reading if a reply is outstanding. Route CSI input through `read-event` if you
+provide a custom event decoder. Do not send separate DA queries or change
+modes owned by Clinedi during the session.
+
+Clinedi restores the native mode and the reported values of the VT modes it
+changes. It uses 1049 to preserve the primary screen, cursor, and rendition.
+1049 uses the terminal's cursor-save slot, so a preceding DECSC save is outside
+this guarantee. Clinedi sets Kitty keyboard flags for the current buffer
+without pushing or popping the flag stack. It does not set the title or the
+default colors or use their save stacks. For themed screens, apply rendition
+to the row text and pass `:base-rendition` to the painter for the erased cells.
+
 `terminal-read-concealed-line` reads one secret line, such as an API key, with
 echo off: it turns echo off through `terminal-disable-input-echo`, reads the
 line, strips a bracketed-paste wrapper, and restores the mode exactly once, also

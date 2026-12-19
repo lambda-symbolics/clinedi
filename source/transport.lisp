@@ -104,7 +104,7 @@
     :initform      nil
     :accessor      stream-terminal-deferred-prefix
     :type          (or null string)
-    :documentation "The bounded prefix of an event that needs an ordinary read.")
+    :documentation "The consumed prefix awaiting completion by a terminal reader.")
    (output-stream
     :initarg       :output-stream
     :reader        stream-terminal-output-stream
@@ -115,6 +115,19 @@
     :reader        stream-terminal-input-file-descriptor
     :type          integer
     :documentation "The POSIX descriptor whose termios state is controlled.")
+   (state
+    :initform      nil
+    :accessor      stream-terminal-state
+    :documentation "The active terminal state owner, or NIL outside a native session.")
+   (state-fence
+    :initform      nil
+    :accessor      stream-terminal-state-fence
+    :type          (member nil :outstanding :indeterminate)
+    :documentation "Whether a DA reply is outstanding or its query could not be sent reliably.")
+   (pending-state-barrier
+    :initform      nil
+    :accessor      stream-terminal-pending-state-barrier
+    :documentation "The DA reply to handle after returning the current paste.")
    (saved-terminal-mode
     :initform      nil
     :accessor      stream-terminal-saved-terminal-mode
@@ -136,16 +149,17 @@
   (:documentation "Restore TERMINAL input state and finish its lifecycle."))
 
 (defgeneric terminal-read-event (terminal)
-  (:documentation "Read and return one semantic input event from TERMINAL."))
+  (:documentation "Read one semantic input event or :TERMINAL-STATE-CHANGED."))
 
-(defgeneric terminal-try-read-event (terminal)
-  (:documentation "Return an event and true, or NIL and false if there is no input yet.
+(defgeneric terminal-try-read-event (terminal &key resumable-p)
+  (:documentation "Return an event and true, or NIL and false if there is no event yet.
 
-Return :DEFERRED and true if the next event needs an ordinary read. Further
-try-reads return :DEFERRED without consuming input. Only one reader may own
-TERMINAL at a time. Stream terminals use the usual delays for burst
-coalescence and standalone Escape. They do not wait for a fragmented CSI
-or SS3 sequence or a paste to complete."))
+By default, return :DEFERRED and true if the next event needs an ordinary read.
+Further default try-reads then return :DEFERRED without consuming input. With
+RESUMABLE-P, a stream terminal keeps the partial event and retries when more
+input arrives. An ordinary read can take over either kind of partial event.
+A transport without try-read support returns :DEFERRED in both cases. Only one
+reader may own TERMINAL at a time."))
 
 (defgeneric terminal-input-ready-p (terminal)
   (:documentation "Return true if TERMINAL has input available to start or resume an ordinary read."))
@@ -187,67 +201,6 @@ Do not sanitize control sequences or flush output."
   (finish-output (stream-terminal-output-stream terminal))
   nil)
 
-(defun terminal-enter-alternate-screen (terminal)
-  "Enter and clear the alternate screen with keyboard and mouse reports enabled."
-  (terminal-write
-   terminal
-   (concatenate 'string
-                (alternate-screen-enter-sequence)
-                (terminal-keyboard-enhancement-enable-sequence)
-                (format nil "~C[2J~C[H" #\Escape #\Escape)
-                (mouse-reporting-enable-sequence)))
-  (terminal-flush terminal)
-  nil)
-
-(defun terminal-leave-alternate-screen (terminal)
-  "Restore display modes, disable input reports and return to the normal screen."
-  (terminal-write
-   terminal
-   (concatenate 'string
-                (format nil "~C[0m~C[?7h~C[?25h" #\Escape #\Escape #\Escape)
-                (mouse-reporting-disable-sequence)
-                (terminal-keyboard-enhancement-disable-sequence)
-                (alternate-screen-leave-sequence)))
-  (terminal-flush terminal)
-  nil)
-
-(defun terminal--disable-input-protocols (terminal)
-  "Best-effort restore ordinary keyboard reporting and paste handling."
-  (let ((failure nil))
-    (labels ((attempt (function)
-               "Run FUNCTION, retaining only the first signaled failure."
-               (handler-case
-                   (funcall function)
-                 (error (condition)
-                   (unless failure
-                     (setf failure condition))))))
-      (attempt
-       (lambda ()
-         (terminal-write terminal
-                          (terminal-bracketed-paste-disable-sequence))))
-      (attempt
-       (lambda ()
-         (terminal-write terminal
-                          (terminal-keyboard-enhancement-disable-sequence))))
-      (attempt (lambda () (terminal-flush terminal))))
-    (when failure
-      (error failure)))
-  nil)
-
-(defun terminal--enable-input-protocols (terminal)
-  "Enable modified keys and bracketed paste, rolling back partial output."
-  (handler-case
-      (progn
-        (terminal-write terminal
-                         (terminal-keyboard-enhancement-enable-sequence))
-        (terminal-write terminal (terminal-bracketed-paste-enable-sequence))
-        (terminal-flush terminal))
-    (error (condition)
-      ; mallet:suppress no-ignore-errors -- the rollback must not mask the original failure
-      (ignore-errors (terminal--disable-input-protocols terminal))
-      (error condition)))
-  nil)
-
 (defmethod terminal-input-ready-p ((terminal stream-terminal))
   "Return true when TERMINAL input can be consumed without blocking."
   (let ((pending (stream-terminal-pending-input-stream terminal)))
@@ -258,17 +211,26 @@ Do not sanitize control sequences or flush output."
      (null
       (or (not (terminal-interactive-p terminal))
           (stream-terminal-deferred-prefix terminal)
+          (stream-terminal-pending-state-barrier terminal)
           pending
           (listen (stream-terminal-input-stream terminal)))))))
+
+(defun terminal--require-line-input (terminal)
+  "Reject raw line input while a state report might still be on the wire."
+  (when (stream-terminal-state-fence terminal)
+    (error 'terminal-error :message "Cannot read a line while a terminal state reply may be outstanding."
+           :operation               ':read-line)))
 
 (defmethod terminal-read-event ((terminal stream-terminal))
   "Read one key, escape sequence, paste, fallback line, or physical stream end."
   (if (terminal-interactive-p terminal)
       (terminal-read-editing-event terminal)
-      (let ((line (read-line (stream-terminal-input-stream terminal) nil nil)))
-        (if line
-            (list :line line)
-            :stream-end))))
+      (progn
+        (terminal--require-line-input terminal)
+        (let ((line (read-line (stream-terminal-input-stream terminal) nil nil)))
+          (if line
+              (list :line line)
+              :stream-end)))))
 
 (defun stream-terminal-create
     (&key
@@ -353,28 +315,34 @@ text cannot invoke editing commands."
            :documentation "The unread portion of the bounded input burst, or NIL.")
    (input :initarg :input :reader terminal-try-input-source
           :documentation "The raw input stream used beyond the prefix.")
-   (replay :initform      (make-array *terminal-try-read-prefix-limit* :element-type 'character :fill-pointer 0)
-           :reader        terminal-try-input-replay
+   (replay :initarg :replay :reader terminal-try-input-replay
            :documentation "The prefix consumed by the decoder during this attempt.")
    (unread-p :initform nil :accessor terminal-try-input-unread-p
-             :documentation "Whether to return the last consumed character again."))
-  (:documentation "A nonblocking decoder stream that records one bounded prefix for replay."))
+             :documentation "Whether to return the last consumed character again.")
+   (eof-p :initform nil :accessor terminal-try-input-eof-p
+          :documentation "Whether the raw stream has reported end of input."))
+  (:documentation "A nonblocking decoder stream that records one prefix for replay."))
 
 (defmethod trivial-gray-streams:stream-read-char-no-hang ((stream terminal-try-input-stream))
-  "Read from STREAM without waiting or consuming beyond the replay bound."
+  "Read from STREAM without waiting, recording the characters for replay."
   (let ((replay (terminal-try-input-replay stream)))
     (cond
       ((shiftf (terminal-try-input-unread-p stream) nil)
        (char replay (1- (length replay))))
-      ((= (length replay) (array-total-size replay))
+      ((and (not *input-resumable-p*) (= (length replay) (array-total-size replay)))
        (throw *input-defer-event-tag* ':deferred))
       (t
        (let* ((prefix    (terminal-try-input-prefix stream))
               (character (if prefix (read-char prefix nil nil))))
          (unless character
            (setf character (read-char-no-hang (terminal-try-input-source stream) nil ':eof)))
-         (when (characterp character)
-           (vector-push character replay))
+         (cond
+           ((eq character ':eof)
+            (setf (terminal-try-input-eof-p stream) t))
+           ((characterp character)
+            (if *input-resumable-p*
+                (vector-push-extend character replay)
+                (vector-push character replay))))
          character)))))
 
 (defmethod trivial-gray-streams:stream-read-char ((stream terminal-try-input-stream))
@@ -388,42 +356,150 @@ text cannot invoke editing commands."
   (setf (terminal-try-input-unread-p stream) t)
   nil)
 
-(defun terminal--try-decode-editing-event (terminal prefix)
-  "Try decoding one event and retain any prefix needed for an ordinary read."
-  (let* ((stream                  (make-instance 'terminal-try-input-stream
-                                    :prefix prefix :input (stream-terminal-input-stream terminal)))
+(defgeneric terminal--handle-state-report (terminal body &key defer-barrier-p)
+  (:documentation "Consume a solicited CSI report BODY, or return NIL.
+Return :BARRIER without consuming the DA reply if DEFER-BARRIER-P is true."))
+
+(defun terminal--decode-event (terminal stream escape-delay)
+  "Decode an event and route any terminal reports around the editing policy."
+  (let* ((tag                   (list nil))
+         (*input-state-fence-p* (stream-terminal-state-fence terminal))
+         (*input-state-report-handler*
+           (when (stream-terminal-state terminal)
+             (lambda (body)
+               (let ((event (terminal--handle-state-report terminal body)))
+                 (when event
+                   (throw tag event)))))))
+    (catch tag
+      (funcall (stream-terminal-event-decoder terminal) stream :escape-delay escape-delay))))
+
+(defun terminal--try-decode-editing-event (terminal prefix &key replay resumable-p)
+  "Try decoding one event without losing bytes on deferral or reader handoff."
+  (let* ((input                   (if replay
+                                      (apply #'make-concatenated-stream
+                                             (make-string-input-stream replay)
+                                             (when prefix (list prefix)))
+                                      prefix))
+         (stream                  (make-instance 'terminal-try-input-stream
+                                    :prefix input :input (stream-terminal-input-stream terminal)
+                                    :replay (make-array *terminal-try-read-prefix-limit* :element-type 'character
+                                                        :fill-pointer 0 :adjustable resumable-p)))
          (*input-defer-event-tag* (list nil))
-         (event                   ':deferred))
+         (*input-resumable-p*     resumable-p)
+         (probe-p                 (stream-terminal-state-fence terminal))
+         (event                   nil))
     (unwind-protect
-         (setf event (catch *input-defer-event-tag*
-                       (let ((decoded (funcall (stream-terminal-event-decoder terminal) stream
-                                               :escape-delay *terminal-escape-delay-seconds*)))
-                         (if (terminal-try-input-unread-p stream) ':deferred decoded))))
-      (setf (stream-terminal-pending-input-stream terminal) (if (and prefix (listen prefix)) prefix)
-            (stream-terminal-deferred-prefix terminal) (if (eq event ':deferred)
-                                                         (terminal-try-input-replay stream))))
-    (values event t)))
+         (setf event
+               (catch *input-defer-event-tag*
+                 (let ((decoded (terminal--decode-event terminal stream
+                                                        (if probe-p 0 *terminal-escape-delay-seconds*))))
+                   (if (or (and (not resumable-p) (terminal-try-input-unread-p stream))
+                           (and probe-p (not (terminal-try-input-eof-p stream)) (eq decoded ':escape)
+                                (= (length (terminal-try-input-replay stream)) 1)))
+                       ':deferred
+                       decoded))))
+      (let ((remaining (if (and input (listen input)) input)))
+        (setf (stream-terminal-deferred-prefix terminal)
+              (when (eq event ':deferred) (terminal-try-input-replay stream))
+              (stream-terminal-pending-input-stream terminal)
+              (if (and (not (eq event ':deferred)) (terminal-try-input-unread-p stream))
+                  (let* ((consumed (terminal-try-input-replay stream))
+                         (unread   (make-string-input-stream consumed (1- (length consumed)))))
+                    (if remaining (make-concatenated-stream unread remaining) unread))
+                  remaining))))
+    (if (and resumable-p (eq event ':deferred))
+        (values nil nil)
+        (values event t))))
 
 (defun terminal--decode-buffered-editing-event
     (terminal prefix-stream &key (escape-delay *terminal-escape-delay-seconds*) replay)
   "Decode one event from REPLAY and PREFIX-STREAM, if given, then TERMINAL's raw input."
-  (let* ((input (stream-terminal-input-stream terminal))
-         (event (funcall (stream-terminal-event-decoder terminal)
-                  (apply #'make-concatenated-stream
-                         (append (if replay (list (make-string-input-stream replay)))
-                                 (if prefix-stream (list prefix-stream))
-                                 (list input)))
-                  :escape-delay escape-delay)))
+  (let* ((input    (stream-terminal-input-stream terminal))
+         (prefixes (append (when replay (list (make-string-input-stream replay)))
+                           (when prefix-stream (list prefix-stream))))
+         (event    (terminal--decode-event terminal
+                                           (apply #'make-concatenated-stream (append prefixes (list input)))
+                                           escape-delay)))
+    ;; The decoder may unread into either prefix. Do not retain the raw stream as pending input.
     (setf (stream-terminal-pending-input-stream terminal)
-          (if (and prefix-stream (listen prefix-stream)) prefix-stream))
+          (let ((remaining (remove-if-not #'listen prefixes)))
+            (when remaining (apply #'make-concatenated-stream remaining))))
     event))
 
-(defun terminal--read-editing-input (terminal &key escape-delay try-p)
+(defun terminal--burst-report-end (burst start)
+  "Return the end of a possible CSI report at START, or :PARTIAL for its prefix."
+  (loop for index from (1+ start) below (length burst)
+        for character = (char burst index)
+        for code = (char-code character)
+        do (cond
+             ((= index (1+ start))
+              (unless (char= character #\[) (return nil)))
+             ((= index (+ start 2))
+              (unless (find character "?>") (return nil)))
+             ((<= #x40 code #x7e)
+              (return (1+ index)))
+             ((not (<= #x20 code #x3f))
+              (return nil)))
+        finally (return ':partial)))
+
+(defun terminal--read-multiline-burst (terminal burst)
+  "Return the paste without solicited replies and retain a fragmented reply."
+  (let* ((barrier     nil)
+         (paste-start (format nil "~C[200~~" #\Escape))
+         (text
+           (with-output-to-string (output)
+             (loop with length = (length burst)
+                   for start = 0 then index
+                   for escape = (position #\Escape burst :start start)
+                   for index = (or escape length)
+                   do (write-string burst output :start start :end index)
+                      (unless escape (return))
+                      (when (let ((size (min (length paste-start) (- length escape))))
+                              (and (>= size 3)
+                                   (string= paste-start burst :end1 size
+                                            :start2 escape :end2 (+ escape size))))
+                       (setf (stream-terminal-pending-input-stream terminal)
+                             (make-string-input-stream burst escape))
+                       (return))
+                      (let* ((end   (unless barrier (terminal--burst-report-end burst escape)))
+                             (body  (when (integerp end) (subseq burst (+ escape 2) end)))
+                             (event (when body
+                                      (terminal--handle-state-report terminal body :defer-barrier-p t))))
+                        (cond
+                          (event
+                           ;; Expose the paste before allowing DA to change the terminal.
+                           (when (eq event ':barrier) (setf barrier body))
+                           (setf index end))
+                         ((eq end ':partial)
+                          (setf (stream-terminal-pending-input-stream terminal)
+                                (make-string-input-stream (subseq burst escape)))
+                          (return))
+                         (t
+                          (write-char #\Escape output)
+                          (incf index))))))))
+    (setf (stream-terminal-pending-state-barrier terminal) barrier)
+    (list ':paste (sanitize-text text))))
+
+(defun terminal--read-editing-input (terminal &key escape-delay try-p resumable-p)
   "Read an editing event or try to read without waiting for more input."
-  (when (and try-p (stream-terminal-deferred-prefix terminal))
-    (return-from terminal--read-editing-input (values ':deferred t)))
+  (let ((barrier (shiftf (stream-terminal-pending-state-barrier terminal) nil)))
+    (when (and barrier (stream-terminal-state terminal))
+      (let ((event (terminal--handle-state-report terminal barrier)))
+        (when event
+          (return-from terminal--read-editing-input (values event t))))))
   (let ((pending (stream-terminal-pending-input-stream terminal))
-        (replay  (shiftf (stream-terminal-deferred-prefix terminal) nil)))
+        (replay  (stream-terminal-deferred-prefix terminal)))
+    (when (and try-p replay)
+      (unless resumable-p
+        (return-from terminal--read-editing-input (values ':deferred t)))
+      (unless (or (and pending (listen pending))
+                  (let* ((input (stream-terminal-input-stream terminal))
+                         (next  (read-char-no-hang input nil ':eof)))
+                    (when (characterp next)
+                      (unread-char next input))
+                    next))
+        (return-from terminal--read-editing-input (values nil nil))))
+    (setf (stream-terminal-deferred-prefix terminal) nil)
     (when (and pending (not (listen pending)))
       (setf (stream-terminal-pending-input-stream terminal) nil
             pending nil))
@@ -431,34 +507,39 @@ text cannot invoke editing commands."
                    (terminal--read-input-burst (stream-terminal-input-stream terminal) :try-p try-p))))
       (cond
         (replay
-         (values (terminal--decode-buffered-editing-event
-                  terminal pending :replay replay :escape-delay escape-delay) t))
+         (if try-p
+             (terminal--try-decode-editing-event terminal pending :replay replay :resumable-p resumable-p)
+             (values (terminal--decode-buffered-editing-event
+                      terminal pending :replay replay :escape-delay escape-delay) t)))
         ((and (null pending) (null burst))
          (values nil nil))
         ((eq burst ':eof)
          (values ':stream-end t))
         ((and burst (terminal--multiline-paste-burst-p burst (stream-terminal-event-prefix-p-function terminal)))
-         (values (list ':paste (sanitize-text burst)) t))
+         (values (if (stream-terminal-state terminal)
+                     (terminal--read-multiline-burst terminal burst)
+                     (list ':paste (sanitize-text burst))) t))
         ((and burst (terminal--plain-text-burst-p burst))
          (values (list ':insert burst) t))
         (t
          (let ((prefix (or pending (make-string-input-stream burst))))
            (if try-p
-               (terminal--try-decode-editing-event terminal prefix)
+               (terminal--try-decode-editing-event terminal prefix :resumable-p resumable-p)
                (values (terminal--decode-buffered-editing-event terminal prefix :escape-delay escape-delay) t))))))))
 
 (defun terminal-read-editing-event (terminal &key (escape-delay *terminal-escape-delay-seconds*))
   "Read one event, batching plain input and preserving multiline paste bursts."
   (values (terminal--read-editing-input terminal :escape-delay escape-delay)))
 
-(defmethod terminal-try-read-event ((terminal terminal))
+(defmethod terminal-try-read-event ((terminal terminal) &key resumable-p)
   "Defer input on a transport that supplies no try-read method."
+  (declare (ignore resumable-p))
   (values ':deferred t))
 
-(defmethod terminal-try-read-event ((terminal stream-terminal))
-  "Try to decode an editing event from TERMINAL without waiting for more input."
+(defmethod terminal-try-read-event ((terminal stream-terminal) &key resumable-p)
+  "Try to decode one editing event without waiting for a partial event to finish."
   (if (terminal-interactive-p terminal)
-      (terminal--read-editing-input terminal :try-p t)
+      (terminal--read-editing-input terminal :try-p t :resumable-p resumable-p)
       (values ':deferred t)))
 
 (define-condition terminal-error (error)
@@ -537,6 +618,7 @@ when reading fails; when echo cannot be turned off on an interactive
 descriptor, TERMINAL-ERROR is signaled before anything is read. A
 bracketed-paste wrapper around the whole line is removed, since a pasted secret
 arrives inside one."
+  (terminal--require-line-input terminal)
   (let ((mode (terminal-disable-input-echo terminal)))
     (unwind-protect
          (let ((line (read-line (stream-terminal-input-stream terminal) nil nil)))
@@ -544,58 +626,9 @@ arrives inside one."
       (when mode
         (terminal-restore-input-echo terminal mode)))))
 
-(defmethod terminal-start ((terminal stream-terminal))
-  "Enter interactive mode, rolling back both protocols and native mode on failure."
-  (unless (terminal-started-p terminal)
-    (let ((saved-mode (terminal-capture-input-mode terminal)))
-      (if (null saved-mode)
-          (setf (terminal-interactive-p terminal) nil
-                (terminal-styled-p terminal) nil
-                (terminal-started-p terminal) t)
-          (handler-case
-              (progn
-                (terminal-activate-input-mode terminal)
-                (setf (stream-terminal-saved-terminal-mode terminal) saved-mode
-                      (terminal-interactive-p terminal) t
-                      (terminal-styled-p terminal)
-                      (funcall (stream-terminal-styling-p-function terminal))
-                      (terminal-started-p terminal) t)
-                (terminal--enable-input-protocols terminal))
-            (error (condition)
-              ; mallet:suppress no-ignore-errors -- the rollback must not mask the original failure
-              (ignore-errors (terminal-restore-input-mode terminal saved-mode))
-              (setf (stream-terminal-saved-terminal-mode terminal) nil
-                    (terminal-interactive-p terminal) nil
-                    (terminal-styled-p terminal) nil
-                    (terminal-started-p terminal) nil)
-              (error 'terminal-error :message "Could not enter terminal input mode."
-                     :operation ':start :cause condition))))))
-  terminal)
-
-(defmethod terminal-stop ((terminal stream-terminal))
-  "Stop all input protocols and restore native mode, attempting every cleanup."
-  (when (terminal-started-p terminal)
-    (let ((failure    nil)
-          (saved-mode (stream-terminal-saved-terminal-mode terminal)))
-      (flet ((attempt (function)
-               (handler-case (funcall function)
-                 (error (condition) (unless failure (setf failure condition))))))
-        (when (terminal-interactive-p terminal)
-          (attempt (lambda () (terminal--disable-input-protocols terminal))))
-        (when saved-mode
-          (attempt (lambda () (terminal-restore-input-mode terminal saved-mode)))))
-      (setf (stream-terminal-saved-terminal-mode terminal) nil
-            (terminal-interactive-p terminal) nil
-            (terminal-styled-p terminal) nil
-            (terminal-started-p terminal) nil)
-      (when failure
-        (error 'terminal-error :message "Could not completely restore terminal state."
-               :operation ':stop :cause failure))))
-  terminal)
-
 (defun read-paste-burst (stream &key (idle-seconds 0.05) (maximum-characters 1000000))
   "Read a bounded literal paste until an idle gap, returning :PASTE or :IGNORE."
-  (when *input-defer-event-tag*
+  (when (and *input-defer-event-tag* (not *input-resumable-p*))
     (throw *input-defer-event-tag* ':deferred))
   (let ((characters (loop repeat maximum-characters
                           collect (or (read-char-no-hang stream nil nil)

@@ -161,36 +161,56 @@ through the standard output or error handle of the same console."
   (:documentation "The terminal class with native input-mode management on this host."))
 
 (defmethod terminal-capture-input-mode ((terminal win32-terminal))
-  "Capture console modes and code pages only for an actual console descriptor."
-  (let ((descriptor (stream-terminal-input-file-descriptor terminal)))
-    (when (terminal--interactive-file-descriptor-p descriptor)
-      (list :input-mode       (terminal--console-mode descriptor)
-            :output-mode      (terminal--console-mode
-                               (terminal--get-std-handle *terminal-standard-output-handle*))
-            :input-code-page  (terminal--get-console-cp)
-            :output-code-page (terminal--get-console-output-cp)))))
+  "Capture console modes and code pages for an interactive descriptor."
+  (let* ((descriptor (stream-terminal-input-file-descriptor terminal))
+         (input-mode (and (integerp descriptor)
+                          (not (minusp descriptor))
+                          (terminal--console-mode descriptor))))
+    (when input-mode
+      (let* ((output           (terminal--get-std-handle *terminal-standard-output-handle*))
+             (output-mode      (terminal--console-mode output))
+             (input-code-page  (terminal--get-console-cp))
+             (output-code-page (terminal--get-console-output-cp)))
+        (when (or (zerop input-code-page) (zerop output-code-page))
+          (error 'terminal-error :message "Could not inspect the console code pages."
+                 :operation               ':start))
+        (list :input-mode       input-mode
+              :output-handle    output
+              :output-mode      output-mode
+              :input-code-page  input-code-page
+              :output-code-page output-code-page)))))
+
+(defun terminal--require-console-success (result operation message)
+  "Signal TERMINAL-ERROR for OPERATION with MESSAGE if RESULT indicates failure."
+  (when (zerop result)
+    (error 'terminal-error :message message :operation operation)))
 
 (defmethod terminal-activate-input-mode ((terminal win32-terminal))
   "Enter virtual-terminal input without line buffering, echo, or quick edit."
-  (let* ((descriptor  (stream-terminal-input-file-descriptor terminal))
-         (output      (terminal--get-std-handle *terminal-standard-output-handle*))
-         (input-mode  (terminal--console-mode descriptor))
-         (output-mode (terminal--console-mode output)))
+  (let* ((descriptor (stream-terminal-input-file-descriptor terminal))
+         (mode       (or (stream-terminal-saved-terminal-mode terminal)
+                         (terminal-capture-input-mode terminal)))
+         (input-mode (getf mode :input-mode)))
     (unless input-mode
       (error 'terminal-error :message "Could not inspect console input mode."
-             :operation ':start :cause nil))
-    (when (zerop (terminal--set-console-mode
-                  descriptor
-                  (logior (logandc2 input-mode *terminal-console-input-cleared-flags*)
-                          *terminal-console-input-set-flags*)))
-      (error 'terminal-error
-             :message "This console does not support virtual terminal input; use Windows Terminal or a console host with virtual terminal processing."
-             :operation ':start :cause nil))
-    (when output-mode
-      (terminal--set-console-mode
-       output (logior output-mode *terminal-console-output-set-flags*)))
-    (terminal--set-console-cp *terminal-utf-8-code-page*)
-    (terminal--set-console-output-cp *terminal-utf-8-code-page*)
+             :operation               ':start))
+    (terminal--require-console-success
+     (terminal--set-console-mode
+      descriptor (logior (logandc2 input-mode *terminal-console-input-cleared-flags*)
+                         *terminal-console-input-set-flags*))
+     ':start "Could not enable virtual terminal input on the console.")
+    (when (getf mode :output-mode)
+      (terminal--require-console-success
+       (terminal--set-console-mode
+        (getf mode :output-handle)
+        (logior (getf mode :output-mode) *terminal-console-output-set-flags*))
+       ':start "Could not enable virtual terminal output on the console."))
+    (terminal--require-console-success
+     (terminal--set-console-cp *terminal-utf-8-code-page*)
+     ':start "Could not switch console input to UTF-8.")
+    (terminal--require-console-success
+     (terminal--set-console-output-cp *terminal-utf-8-code-page*)
+     ':start "Could not switch console output to UTF-8.")
     nil))
 
 (defmethod terminal-disable-input-echo ((terminal win32-terminal))
@@ -210,14 +230,23 @@ through the standard output or error handle of the same console."
 
 (defmethod terminal-restore-input-mode ((terminal win32-terminal) mode)
   "Restore the exact console modes and code pages captured in MODE."
-  (let ((descriptor (stream-terminal-input-file-descriptor terminal))
-        (output     (terminal--get-std-handle *terminal-standard-output-handle*)))
-    (terminal--set-console-mode descriptor (getf mode :input-mode))
-    (when (getf mode :output-mode)
-      (terminal--set-console-mode output (getf mode :output-mode)))
-    (terminal--set-console-cp (getf mode :input-code-page))
-    (terminal--set-console-output-cp (getf mode :output-code-page))
-    nil))
+  (let ((failure nil))
+    (flet ((attempt (result message)
+             (when (and (zerop result) (null failure))
+               (setf failure message))))
+      (attempt (terminal--set-console-output-cp (getf mode :output-code-page))
+               "Could not restore the console output code page.")
+      (attempt (terminal--set-console-cp (getf mode :input-code-page))
+               "Could not restore the console input code page.")
+      (when (getf mode :output-mode)
+        (attempt (terminal--set-console-mode (getf mode :output-handle) (getf mode :output-mode))
+                 "Could not restore the console output mode."))
+      (attempt (terminal--set-console-mode (stream-terminal-input-file-descriptor terminal)
+                                           (getf mode :input-mode))
+               "Could not restore the console input mode."))
+    (when failure
+      (error 'terminal-error :message failure :operation ':stop)))
+  nil)
 
 
 ;;;; -- Console Input Stream --
