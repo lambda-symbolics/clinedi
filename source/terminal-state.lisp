@@ -12,6 +12,9 @@
   (screen-status ':idle)
   (screen-requested-p nil))
 
+(defparameter *terminal-screen-wait-seconds* 1
+  "The maximum idle wait for a batch of replies during screen acquisition.")
+
 (defparameter *terminal-state-mouse-tracking-modes* '(9 1000 1001 1002 1003)
   "The DEC private modes that select a mouse tracking protocol.")
 
@@ -27,6 +30,11 @@
   "Return the control that sets or resets DEC private MODE."
   (terminal--csi "?~D~:[l~;h~]" mode enabled-p))
 
+(defun terminal--start-screen-wait (terminal)
+  "Set the deadline for the current batch of screen reports."
+  (setf (stream-terminal-screen-deadline terminal)
+        (+ (get-internal-real-time) (round (* *terminal-screen-wait-seconds* internal-time-units-per-second)))))
+
 (defun terminal--state-query (terminal stage sequence)
   "Send SEQUENCE and a primary DA query as one ordered probe batch.
 
@@ -41,7 +49,9 @@ queries or changes to the owned modes into the same session."
           (stream-terminal-state-fence terminal) ':indeterminate)
     (terminal-write terminal (concatenate 'string sequence (terminal--csi "c")))
     (terminal-flush terminal)
-    (setf (stream-terminal-state-fence terminal) ':outstanding))
+    (setf (stream-terminal-state-fence terminal) ':outstanding)
+    (when (terminal-state-screen-requested-p state)
+      (terminal--start-screen-wait terminal)))
   nil)
 
 (defun terminal--query-primary-state (terminal)
@@ -85,7 +95,7 @@ queries or changes to the owned modes into the same session."
           (push (cons name controls) (terminal-state-primary state)))
       t)))
 
-(defun terminal--change-state (terminal name sequence inverse &key screen-p)
+(defun terminal--change-state (terminal name sequence &key inverse screen-p)
   "Write SEQUENCE after recording INVERSE under NAME."
   (terminal--save-inverse terminal name inverse :screen-p screen-p)
   (terminal-write terminal sequence)
@@ -97,7 +107,7 @@ queries or changes to the owned modes into the same session."
   (unless (terminal-started-p terminal)
     (when (eq (stream-terminal-state-fence terminal) ':indeterminate)
       (error 'terminal-error :message "Cannot restart this terminal after an incomplete state query."
-             :operation ':start))
+             :operation               ':start))
     (let ((mode (terminal-capture-input-mode terminal)))
       (setf (stream-terminal-saved-terminal-mode terminal) mode)
       (handler-case
@@ -108,9 +118,13 @@ queries or changes to the owned modes into the same session."
                     (terminal-styled-p terminal)
                     (not (null (funcall (stream-terminal-styling-p-function terminal))))
                     (stream-terminal-state terminal) (make-terminal-state))
-              (if (eq (stream-terminal-state-fence terminal) ':outstanding)
-                  (setf (terminal-state-probe (stream-terminal-state terminal)) ':discard)
-                  (terminal--query-primary-state terminal)))
+              (case (stream-terminal-state-fence terminal)
+                (:outstanding
+                 (setf (terminal-state-probe (stream-terminal-state terminal)) ':discard))
+                (:expired
+                 (setf (terminal-state-probe (stream-terminal-state terminal)) ':expired))
+                (otherwise
+                 (terminal--query-primary-state terminal))))
             (setf (terminal-started-p terminal) t))
         (error (condition)
           (handler-case (terminal-stop terminal)
@@ -124,6 +138,7 @@ queries or changes to the owned modes into the same session."
   (let ((state   (shiftf (stream-terminal-state terminal) nil))
         (mode    (shiftf (stream-terminal-saved-terminal-mode terminal) nil))
         (failure nil))
+    (setf (stream-terminal-screen-deadline terminal) nil)
     (when state
       (let* ((screen-failure  (terminal--restore-actions terminal (terminal-state-screen state)))
              (primary-failure (terminal--restore-actions terminal (terminal-state-primary state))))
@@ -139,12 +154,24 @@ queries or changes to the owned modes into the same session."
              :operation ':stop :cause failure)))
   terminal)
 
+(defun terminal--enter-basic-screen (terminal state)
+  "Enter the alternate buffer without changing modes whose prior values are unknown."
+  (terminal--change-state terminal ':alternate-screen
+                          (alternate-screen-enter-sequence) :inverse (alternate-screen-leave-sequence) :screen-p t)
+  (setf (terminal-state-screen-status state) ':active))
+
 (defun terminal--begin-screen (terminal state)
-  "Start a fresh buffer probe if the screen is requested and no batch is in flight."
+  "Start acquisition or wait for the batch already in flight."
   (when (and (terminal-state-screen-requested-p state)
-             (eq (terminal-state-screen-status state) ':idle)
-             (null (terminal-state-probe state)))
-    (terminal--state-query terminal ':screen-preflight (terminal--csi "?1049$p"))))
+             (eq (terminal-state-screen-status state) ':idle))
+    (case (terminal-state-probe state)
+      ((nil)
+       (terminal--state-query terminal ':screen-preflight (terminal--csi "?1049$p")))
+      (:expired
+       (terminal--enter-basic-screen terminal state))
+      (otherwise
+       (unless (stream-terminal-screen-deadline terminal)
+         (terminal--start-screen-wait terminal))))))
 
 (defgeneric terminal-enter-alternate-screen (terminal)
   (:documentation "Request a nested screen and return :ACTIVE, :PENDING or :UNSUPPORTED.
@@ -154,10 +181,12 @@ its status after :TERMINAL-STATE-CHANGED. Paint only after :ACTIVE. Release
 either a pending or active request with TERMINAL-LEAVE-ALTERNATE-SCREEN."))
 
 (defmethod terminal-enter-alternate-screen ((terminal terminal))
+  "Return :UNSUPPORTED for terminals without a screen implementation."
   (declare (ignore terminal))
   ':unsupported)
 
 (defmethod terminal-enter-alternate-screen ((terminal stream-terminal))
+  "Request the alternate screen and return the current acquisition status."
   (let ((state (stream-terminal-state terminal)))
     (if state
         (progn
@@ -169,22 +198,28 @@ either a pending or active request with TERMINAL-LEAVE-ALTERNATE-SCREEN."))
               (error 'terminal-error :message "Could not query the alternate screen state."
                      :operation ':enter-screen :cause condition)))
           (case (terminal-state-screen-status state)
-            (:active ':active)
-            (:unsupported ':unsupported)
-            (otherwise ':pending)))
+            (:active
+             ':active)
+            (:unsupported
+             ':unsupported)
+            (otherwise
+             ':pending)))
         ':unsupported)))
 
 (defgeneric terminal-leave-alternate-screen (terminal)
   (:documentation "Release the screen request and restore its state once. Return NIL."))
 
 (defmethod terminal-leave-alternate-screen ((terminal terminal))
+  "Return NIL for terminals without a screen implementation."
   (declare (ignore terminal))
   nil)
 
 (defmethod terminal-leave-alternate-screen ((terminal stream-terminal))
+  "Cancel pending acquisition and restore any changes to the screen."
   (let ((state (stream-terminal-state terminal)))
     (when state
-      (setf (terminal-state-screen-requested-p state) nil
+      (setf (stream-terminal-screen-deadline terminal) nil
+            (terminal-state-screen-requested-p state) nil
             (terminal-state-screen-reports state) nil)
       (unless (eq (terminal-state-screen-status state) ':unsupported)
         (setf (terminal-state-screen-status state) ':idle))
@@ -197,7 +232,7 @@ either a pending or active request with TERMINAL-LEAVE-ALTERNATE-SCREEN."))
                  :operation ':leave-screen :cause failure)))))
   nil)
 
-(defun terminal--report-field-ranges (body prefix suffix &optional count)
+(defun terminal--report-field-ranges (body prefix suffix &key count)
   "Return the decimal field ranges between PREFIX and SUFFIX in BODY.
 
 If COUNT is given, require exactly that many fields. Otherwise validate the
@@ -241,13 +276,13 @@ field list without retaining ranges and return true."
     (cond
       ((and flags (not (string= flags "5")))
        (terminal--change-state terminal ':kitty (terminal--csi "=5u")
-                               (terminal--csi "=~Au" flags)))
+                               :inverse (terminal--csi "=~Au" flags)))
       ((and (not flags) level (/= level 1))
        (terminal--change-state terminal ':modify-other-keys (terminal--csi ">4;1m")
-                               (terminal--csi ">4;~Dm" level))))
+                               :inverse (terminal--csi ">4;~Dm" level))))
     (when (eql (rest (assoc 2004 reports)) 2)
       (terminal--change-state terminal 2004 (terminal--dec-mode 2004 t)
-                              (terminal--dec-mode 2004 nil)))))
+                              :inverse (terminal--dec-mode 2004 nil)))))
 
 (defun terminal--mouse-selection (reports mode group &key exclusive-p)
   "Return active GROUP members and true if MODE may be selected using REPORTS."
@@ -263,17 +298,17 @@ field list without retaining ranges and return true."
   (dolist (peer active)
     (unless (= peer mode)
       (terminal--change-state terminal peer (terminal--dec-mode peer nil)
-                              (terminal--dec-mode peer t) :screen-p t)))
+                              :inverse (terminal--dec-mode peer t) :screen-p t)))
   (unless (member mode active)
     (terminal--change-state terminal mode (terminal--dec-mode mode t)
-                            (terminal--dec-mode mode nil) :screen-p t)))
+                            :inverse (terminal--dec-mode mode nil) :screen-p t)))
 
 (defun terminal--screen-modes (terminal reports)
   "Set the supported alternate-buffer input modes with known prior values."
   (let ((flags (rest (assoc ':kitty reports))))
     (when (and flags (not (string= flags "5")))
       (terminal--change-state terminal ':kitty (terminal--csi "=5u")
-                              (terminal--csi "=~Au" flags) :screen-p t)))
+                              :inverse (terminal--csi "=~Au" flags) :screen-p t)))
   ;; Do not start reports in a coordinate format the input reader does not decode.
   (multiple-value-bind (tracking tracking-known-p)
       (terminal--mouse-selection reports 1002 *terminal-state-mouse-tracking-modes* :exclusive-p t)
@@ -290,6 +325,9 @@ field list without retaining ranges and return true."
      (terminal--screen-modes terminal reports)
      (setf (terminal-state-screen-reports state) reports
            (terminal-state-screen-status state) ':active))
+    ((nil 0)
+     ;; We already sent 1049h and saved its inverse.
+     (setf (terminal-state-screen-status state) ':active))
     (otherwise
      (when (eql (rest (assoc 1049 reports)) 2)
        ;; A reset report proves that we did not enter the alternate buffer.
@@ -297,27 +335,34 @@ field list without retaining ranges and return true."
      (terminal-leave-alternate-screen terminal)
      (setf (terminal-state-screen-status state) ':unsupported))))
 
-(defun terminal--accept-barrier (terminal state)
-  "Finish the current probe on receipt of its DA reply."
-  (let ((stage   (shiftf (terminal-state-probe state) nil))
-        (reports (shiftf (terminal-state-reports state) nil)))
-    (setf (stream-terminal-state-fence terminal) nil)
+(defun terminal--finish-batch (terminal &key expired-p)
+  "Finish a probe after DA or retire the batch without issuing further queries on timeout."
+  (let* ((state   (stream-terminal-state terminal))
+         (stage   (shiftf (terminal-state-probe state) (when expired-p ':expired)))
+         (reports (shiftf (terminal-state-reports state) nil)))
+    (setf (stream-terminal-screen-deadline terminal) nil
+          (stream-terminal-state-fence terminal) (when expired-p ':expired))
     (handler-case
         (case stage
           (:discard
-           (terminal--query-primary-state terminal))
-          (:primary
-           (terminal--primary-modes terminal reports)
-           (terminal--begin-screen terminal state))
-          (:canceled
+           (if expired-p
+               (terminal--begin-screen terminal state)
+               (terminal--query-primary-state terminal)))
+          ((:primary :canceled)
+           (when (and (eq stage ':primary) (not expired-p))
+             (terminal--primary-modes terminal reports))
            (terminal--begin-screen terminal state))
           (:screen-preflight
-           (if (eql (rest (assoc 1049 reports)) 2)
-               (progn
-                 (terminal--save-inverse terminal ':alternate-screen
-                                         (alternate-screen-leave-sequence) :screen-p t)
-                 (terminal--query-screen-state terminal))
-               (setf (terminal-state-screen-status state) ':unsupported)))
+           (let ((mode (rest (assoc 1049 reports))))
+             (cond
+               ((member mode '(1 3 4))
+                (setf (terminal-state-screen-status state) ':unsupported))
+               ((or expired-p (not (eql mode 2)))
+                (terminal--enter-basic-screen terminal state))
+               (t
+                (terminal--save-inverse terminal ':alternate-screen
+                                        (alternate-screen-leave-sequence) :screen-p t)
+                (terminal--query-screen-state terminal)))))
           (:screen-confirmation
            (terminal--confirm-screen terminal state reports)))
       (error (condition)
@@ -329,12 +374,12 @@ field list without retaining ranges and return true."
 
 (defun terminal--state-report-key (body)
   "Return the probe key and value in CSI BODY, or NIL if it is not a report."
-  (let* ((mode-fields (terminal--report-field-ranges body "?" "$y" 2))
+  (let* ((mode-fields (terminal--report-field-ranges body "?" "$y" :count 2))
          (mode        (terminal--report-integer body (first mode-fields) 2026))
          (status      (terminal--report-integer body (second mode-fields) 4))
-         (kitty       (first (terminal--report-field-ranges body "?" "u" 1)))
+         (kitty       (first (terminal--report-field-ranges body "?" "u" :count 1)))
          (modify      (terminal--report-integer
-                       body (first (terminal--report-field-ranges body ">4;" "m" 1)) 2)))
+                       body (first (terminal--report-field-ranges body ">4;" "m" :count 1)) 2)))
     (cond
       ((and mode status)
        (values mode status))
@@ -354,13 +399,16 @@ field list without retaining ranges and return true."
           (and key
                (or (eq key ':barrier)
                    (case stage
-                     (:primary (member key '(2004 :kitty :modify-other-keys)))
-                     (:screen-preflight (eql key 1049))
+                     (:primary
+                      (member key '(2004 :kitty :modify-other-keys)))
+                     (:screen-preflight
+                      (eql key 1049))
                      (:screen-confirmation
                       (or (member key '(1049 7 25 2026 :kitty))
                           (member key *terminal-state-mouse-tracking-modes*)
                           (member key *terminal-state-mouse-encoding-modes*)))
-                     ((:canceled :discard) t))))))))
+                     ((:canceled :discard :expired)
+                      t))))))))
 
 (defmethod terminal--handle-state-report ((terminal stream-terminal) body &key defer-barrier-p)
   "Apply one solicited report, unless DEFER-BARRIER-P defers its DA reply."
@@ -368,7 +416,7 @@ field list without retaining ranges and return true."
     (let ((state (stream-terminal-state terminal)))
       (multiple-value-bind (key value) (terminal--state-report-key body)
         (if (eq key ':barrier)
-            (if defer-barrier-p ':barrier (terminal--accept-barrier terminal state))
+            (if defer-barrier-p ':barrier (terminal--finish-batch terminal))
             (progn
               (unless (assoc key (terminal-state-reports state))
                 (push (cons key value) (terminal-state-reports state)))

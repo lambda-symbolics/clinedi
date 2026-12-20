@@ -81,8 +81,13 @@ same session. Invalidate the painter before drawing on it.
 Use the same terminal object and serialize reads, writes, and lifecycle calls.
 The terminal must deliver report replies before the primary DA reply that ends
 each batch. Clinedi waits for that reply before issuing another batch, even
-after cancellation or restart on the same object. Without the reply,
-acquisition can remain pending. A query write or flush failure signals
+after cancellation or restart on the same object. If a batch has no DA reply
+within one second, keep reading events to start fullscreen without further
+queries. Late replies are discarded until DA. If mode 1049 is unknown or
+unreported, Clinedi assumes the usual alternate screen switch works and pairs
+it with a restore on exit. It skips optional screen modes in this case.
+An already active or permanently disabled buffer, or an explicit indication
+that the switch failed, gives `:unsupported`. A query write or flush failure signals
 `terminal-error`. Clinedi cannot tell whether the terminal will reply, so
 restart and line reads fail on that object. Use a fresh transport with a
 separate input stream. Do not hand input to another reader while a reply may

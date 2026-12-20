@@ -122,8 +122,12 @@
    (state-fence
     :initform      nil
     :accessor      stream-terminal-state-fence
-    :type          (member nil :outstanding :indeterminate)
-    :documentation "Whether a DA reply is outstanding or its query could not be sent reliably.")
+    :type          (member nil :outstanding :expired :indeterminate)
+    :documentation "Whether a reply is pending, late, or the query failed during output.")
+   (screen-deadline
+    :initform      nil
+    :accessor      stream-terminal-screen-deadline
+    :documentation "The internal time when a pending screen can proceed without a reply.")
    (pending-state-barrier
     :initform      nil
     :accessor      stream-terminal-pending-state-barrier
@@ -201,6 +205,11 @@ Do not sanitize control sequences or flush output."
   (finish-output (stream-terminal-output-stream terminal))
   nil)
 
+(defun terminal--screen-wait-expired-p (terminal)
+  "Return true when a screen request has waited long enough for replies."
+  (let ((deadline (stream-terminal-screen-deadline terminal)))
+    (and deadline (>= (get-internal-real-time) deadline))))
+
 (defmethod terminal-input-ready-p ((terminal stream-terminal))
   "Return true when TERMINAL input can be consumed without blocking."
   (let ((pending (stream-terminal-pending-input-stream terminal)))
@@ -210,6 +219,7 @@ Do not sanitize control sequences or flush output."
     (not
      (null
       (or (not (terminal-interactive-p terminal))
+          (terminal--screen-wait-expired-p terminal)
           (stream-terminal-deferred-prefix terminal)
           (stream-terminal-pending-state-barrier terminal)
           pending
@@ -363,7 +373,7 @@ Return :BARRIER without consuming the DA reply if DEFER-BARRIER-P is true."))
 (defun terminal--decode-event (terminal stream escape-delay)
   "Decode an event and route any terminal reports around the editing policy."
   (let* ((tag                   (list nil))
-         (*input-state-fence-p* (stream-terminal-state-fence terminal))
+         (*input-state-fence-p* (eq (stream-terminal-state-fence terminal) ':outstanding))
          (*input-state-report-handler*
            (when (stream-terminal-state terminal)
              (lambda (body)
@@ -386,7 +396,7 @@ Return :BARRIER without consuming the DA reply if DEFER-BARRIER-P is true."))
                                                         :fill-pointer 0 :adjustable resumable-p)))
          (*input-defer-event-tag* (list nil))
          (*input-resumable-p*     resumable-p)
-         (probe-p                 (stream-terminal-state-fence terminal))
+         (probe-p                 (eq (stream-terminal-state-fence terminal) ':outstanding))
          (event                   nil))
     (unwind-protect
          (setf event
@@ -529,6 +539,11 @@ Return :BARRIER without consuming the DA reply if DEFER-BARRIER-P is true."))
 
 (defun terminal-read-editing-event (terminal &key (escape-delay *terminal-escape-delay-seconds*))
   "Read one event, batching plain input and preserving multiline paste bursts."
+  ;; A blocking read cannot wake up for a missing reply. Poll only during acquisition.
+  (loop while (stream-terminal-screen-deadline terminal)
+        do (multiple-value-bind (event ready-p) (terminal-try-read-event terminal :resumable-p t)
+             (when ready-p (return-from terminal-read-editing-event event))
+             (sleep 0.005)))
   (values (terminal--read-editing-input terminal :escape-delay escape-delay)))
 
 (defmethod terminal-try-read-event ((terminal terminal) &key resumable-p)
@@ -539,7 +554,11 @@ Return :BARRIER without consuming the DA reply if DEFER-BARRIER-P is true."))
 (defmethod terminal-try-read-event ((terminal stream-terminal) &key resumable-p)
   "Try to decode one editing event without waiting for a partial event to finish."
   (if (terminal-interactive-p terminal)
-      (terminal--read-editing-input terminal :try-p t :resumable-p resumable-p)
+      (multiple-value-bind (event ready-p)
+          (terminal--read-editing-input terminal :try-p t :resumable-p resumable-p)
+        (if (and (not ready-p) (terminal--screen-wait-expired-p terminal))
+            (values (terminal--finish-batch terminal :expired-p t) t)
+            (values event ready-p)))
       (values ':deferred t)))
 
 (define-condition terminal-error (error)
