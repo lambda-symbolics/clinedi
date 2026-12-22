@@ -333,7 +333,8 @@ Return NIL for malformed input or unrequested extra fields."
               ((and navigation (= code 1) (<= count 2))
                (input--navigation-key-event navigation modifiers))
               ((and (char= final #\u) (<= count 2))
-               (input--character-key-event code modifiers shifted))
+               ;; The Kitty protocol gives keypad Enter its own code.
+               (input--character-key-event (if (= code 57414) 13 code) modifiers shifted))
               ((and (char= final #\~) (= code 27) (= count 3))
                (input--character-key-event (third parameters) modifiers))
               ((and (char= final #\~) (<= count 2))

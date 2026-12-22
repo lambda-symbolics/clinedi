@@ -182,6 +182,9 @@
                              (string #\return))))
   (dolist (case '(("CSI-u line-feed event" "[10u" :submit)
                   ("CSI-u carriage-return event" "[13u" :submit)
+                  ("Kitty keypad Enter event" "[57414u" :submit)
+                  ("Kitty keypad Enter with Num Lock" "[57414;129u" :submit)
+                  ("Kitty modified keypad Enter with Num Lock" "[57414;130u" :insert-newline)
                   ("CSI-u tab event" "[9u" :complete)
                   ("CSI-u shift-tab event" "[9;2u" :complete-previous)
                   ("CSI-u control-tab event" "[9;5u" :focus-next)
@@ -238,7 +241,7 @@
                  (third case)
                  (input-test--event
                   (input-test--escape-sequence (second case)))))
-  (dolist (code '(10 13))
+  (dolist (code '(10 13 57414))
     (loop for modifier from 2 to 8
           do (check-equal
               (format nil "CSI-u modified Enter code ~D modifier ~D"
