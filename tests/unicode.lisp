@@ -222,6 +222,12 @@
     (let ((clean "a b"))
       (check-true "sanitizing clean single-line text returns the same string"
                   (eq clean (sanitize-text clean :single-line-p t))))
+    (let ((prefix (make-string 2048 :initial-element #\x)))
+      (check-equal "sanitizing preserves the prefix before adjacent controls"
+                   (format nil "~a~%a~%  b" prefix)
+                   (sanitize-text (format nil "~a~%a~c~%~c~cb" prefix
+                                          #\return #\tab (code-char 27))
+                                  :tab-width 2 :replacement-character nil)))
     (check-equal "CRLF becomes one newline"
                  (format nil "a~%b")
                  (sanitize-text (format nil "a~c~%b" #\return)))
