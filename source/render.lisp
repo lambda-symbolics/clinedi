@@ -159,53 +159,6 @@ still needs to be materialized."
         maximize row into cursor-row
         finally (return (or cursor-row 0))))
 
-(defun screen--boundary-positions (text prompt-width columns)
-  "Return grapheme boundary indexes and screen positions throughout TEXT."
-  (setf columns (max 1 columns)
-        prompt-width (max 0 prompt-width))
-  (unicode--call-with-cell-locale
-   (lambda ()
-     (let ((positions    nil)
-           (row          (floor prompt-width columns))
-           (column       (mod prompt-width columns))
-           (pending-wrap (and (plusp prompt-width)
-                              (zerop (mod prompt-width columns))))
-           (index        0))
-       (push (list 0 row column) positions)
-       (loop while (< index (length text))
-             do (let ((character (char text index)))
-                  (cond
-                    ((char= character #\newline)
-                     (incf index)
-                     (if pending-wrap
-                         (setf pending-wrap nil)
-                         (incf row))
-                     (setf column 0))
-                    ((char= character #\return)
-                     (incf index)
-                     (setf column 0
-                           pending-wrap nil))
-                    (t
-                     (let* ((next  (grapheme-next-boundary text index))
-                            (width (min columns
-                                        (grapheme-cell-width
-                                         text index next))))
-                       (when (plusp width)
-                         (when pending-wrap
-                           (setf pending-wrap nil))
-                         (when (and (plusp column)
-                                    (> (+ column width) columns))
-                           (incf row)
-                           (setf column 0))
-                         (incf column width)
-                         (when (= column columns)
-                           (incf row)
-                           (setf column 0
-                                 pending-wrap t)))
-                       (setf index next))))
-                 (push (list index row column) positions)))
-       (nreverse positions)))))
-
 (defstruct (screen-editor-layout
             (:constructor screen--make-editor-layout))
   "A word-wrapped editable display and its source-boundary geometry."
