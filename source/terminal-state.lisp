@@ -154,10 +154,21 @@ queries or changes to the owned modes into the same session."
              :operation ':stop :cause failure)))
   terminal)
 
+(defvar *terminal-environment* #'uiop:getenv
+  "Read terminal identification from the environment at screen acquisition.")
+
 (defun terminal--enter-basic-screen (terminal state)
-  "Enter the alternate buffer without changing modes whose prior values are unknown."
+  "Enter the alternate buffer without a usable mode report."
   (terminal--change-state terminal ':alternate-screen
                           (alternate-screen-enter-sequence) :inverse (alternate-screen-leave-sequence) :screen-p t)
+  ;; Tern accepts these modes even when it does not answer DECRQM.
+  ;; Assume both are initially off and undo each change on screen exit.
+  (when (and (equal (funcall *terminal-environment* "TERM_PROGRAM") "tern")
+             (not (funcall *terminal-environment* "TMUX"))
+             (not (funcall *terminal-environment* "STY")))
+    (dolist (mode '(1006 1002))
+      (terminal--change-state terminal mode (terminal--dec-mode mode t)
+                              :inverse (terminal--dec-mode mode nil) :screen-p t)))
   (setf (terminal-state-screen-status state) ':active))
 
 (defun terminal--begin-screen (terminal state)
