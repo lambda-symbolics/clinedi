@@ -154,10 +154,20 @@ queries or changes to the owned modes into the same session."
              :operation ':stop :cause failure)))
   terminal)
 
+(defvar *terminal-environment* #'uiop:getenv
+  "Read terminal identification from the environment at screen acquisition.")
+
 (defun terminal--enter-basic-screen (terminal state)
-  "Enter the alternate buffer without changing modes whose prior values are unknown."
+  "Enter the alternate buffer without a usable mode report."
   (terminal--change-state terminal ':alternate-screen
                           (alternate-screen-enter-sequence) :inverse (alternate-screen-leave-sequence) :screen-p t)
+  ;; Tern switches keyboard stacks on 1049h. Push and pop on the new
+  ;; stack so modified Enter works even when the probe timed out.
+  (when (and (equal (funcall *terminal-environment* "TERM_PROGRAM") "tern")
+             (not (funcall *terminal-environment* "TMUX"))
+             (not (funcall *terminal-environment* "STY")))
+    (terminal--change-state terminal ':kitty (terminal--csi ">5u")
+                            :inverse (terminal--csi "<u") :screen-p t))
   (setf (terminal-state-screen-status state) ':active))
 
 (defun terminal--begin-screen (terminal state)
